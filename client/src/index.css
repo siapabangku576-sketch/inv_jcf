@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --wms-bg: #f1f5f9;
+    --wms-surface: #ffffff;
+    --wms-surface-muted: #f8fafc;
+    --wms-border: #e2e8f0;
+    --wms-navy: #0b1220;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--wms-bg);
+    color: #0f172a;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  /* Crisp subtle custom scrollbars for WMS tables & panels */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+  }
+}
+
+/* Harmonize legacy warm surface utility tokens into clean Enterprise WMS Slate palette */
+.bg-\[\#FAF8F4\] {
+  background-color: #f8fafc !important;
+}
+.bg-\[\#FCFBF8\] {
+  background-color: #f8fafc !important;
+}
+.border-\[\#E8E2D6\],
+.border-\[\#EFEAE0\],
+.border-\[\#E2DACB\],
+.border-\[\#DDD4C4\],
+.border-\[\#F0EAE0\],
+.border-\[\#E6DEC9\] {
+  border-color: #e2e8f0 !important;
+}
+.divide-\[\#F3EFE6\] > :not(:last-child),
+.divide-\[\#EFEAE0\] > :not(:last-child),
+.divide-\[\#F6F2EA\] > :not(:last-child) {
+  border-color: #f1f5f9 !important;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp A4 Print Stylesheet for Surat Jalan & Operational Reports */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}
