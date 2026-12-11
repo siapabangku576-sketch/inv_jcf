@@ -78,7 +78,9 @@ export function buildExcelXmlWorkbook(
     const rowsXml = rows
       .map((row, idx) => {
         const isCoverHeader = headers === null && idx === 8;
-        const styleId = isCoverHeader ? 'Header' : undefined;
+        const firstStr = String(row[0] ?? '').toUpperCase();
+        const isTotalRow = headers !== null && firstStr.startsWith('TOTAL');
+        const styleId = isCoverHeader ? 'Header' : isTotalRow ? 'TotalRow' : undefined;
         return `<Row>${row.map((cell) => renderCellXml(cell, styleId)).join('')}</Row>`;
       })
       .join('\n');
@@ -107,8 +109,12 @@ export function buildExcelXmlWorkbook(
    <Font ss:FontName="Calibri" ss:Size="10" ss:Color="#1E293B"/>
   </Style>
   <Style ss:ID="Header">
-   <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#FFFFFF"/>
-   <Interior ss:Color="#0F172A" ss:Pattern="Solid"/>
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#F4C954"/>
+   <Interior ss:Color="#141619" ss:Pattern="Solid"/>
+  </Style>
+  <Style ss:ID="TotalRow">
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#111214"/>
+   <Interior ss:Color="#FDF8E8" ss:Pattern="Solid"/>
   </Style>
  </Styles>
  ${allWorksheets}

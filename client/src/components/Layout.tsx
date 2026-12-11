@@ -6,15 +6,16 @@ import {
   Building2,
   ChefHat,
   ChevronRight,
+  ClipboardCheck,
   ClipboardList,
   Clock,
+  Coins,
   Cookie,
   LayoutDashboard,
   LogOut,
   Menu,
   MessageSquare,
   PackageCheck,
-  Radio,
   Settings,
   ShieldCheck,
   ShoppingBag,
@@ -48,9 +49,11 @@ const ROUTE_TITLES: Record<string, { title: string; module: string }> = {
   '/outlet-portal/receive': { title: 'Terima Barang Masuk (ACC Surat Jalan)', module: 'BRANCH PORTAL' },
   '/outlet-portal/request': { title: 'Minta Barang ke Pusat (PO)', module: 'BRANCH PORTAL' },
   '/outlet-portal/stock': { title: 'Stok Toko, Penjualan & Pengeluaran', module: 'BRANCH PORTAL' },
+  '/outlet-portal/opname': { title: 'Stock Opname (SO) Cabang', module: 'BRANCH PORTAL' },
   '/branch-monitor': { title: 'Monitoring Gudang Besar & Toko Daerah', module: 'MULTI-BRANCH' },
   '/orders': { title: 'Pesanan Cabang & Pelacakan (PO)', module: 'FULFILLMENT' },
   '/production': { title: 'Batch Produksi & QC', module: 'PRODUCTION' },
+  '/raw-materials': { title: 'Bahan Baku, Resep (BOM) & HPP Rupiah', module: 'RAW MATERIALS' },
   '/inventory': { title: 'Inventory & Ledger Gudang', module: 'WAREHOUSE' },
   '/shipments': { title: 'Surat Jalan & Dispatch (SJ)', module: 'LOGISTICS' },
   '/outlets': { title: 'Data Cabang / Outlet', module: 'MASTER DATA' },
@@ -72,7 +75,7 @@ function getWibClock(): string {
 
 export function Layout() {
   const { user, settings, logout, can } = useAuth();
-  const { connected, onlineCount, unreadChatCount } = useRealtime();
+  const { connected, unreadChatCount } = useRealtime();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [wibTime, setWibTime] = useState(getWibClock);
@@ -82,6 +85,15 @@ export function Layout() {
     const id = setInterval(() => setWibTime(getWibClock()), 30_000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpen]);
 
   const userRoles = user?.roles ?? [];
   const canOpenSettings =
@@ -95,10 +107,12 @@ export function Layout() {
     { to: '/outlet-portal/receive', label: 'Terima Barang', icon: PackageCheck, permission: 'outlet:portal', group: 'operasional' },
     { to: '/outlet-portal/request', label: 'Minta Barang (PO)', icon: ClipboardList, permission: 'outlet:portal', group: 'operasional' },
     { to: '/outlet-portal/stock', label: 'Penjualan & Pengeluaran', icon: ShoppingBag, permission: 'outlet:portal', group: 'operasional' },
+    { to: '/outlet-portal/opname', label: 'Stock Opname (SO)', icon: ClipboardCheck, permission: 'outlet:portal', group: 'operasional' },
     { to: '/', label: 'Dashboard Grafik', icon: LayoutDashboard, permission: 'dashboard:read', group: 'operasional' },
     { to: '/branch-monitor', label: 'Stok Gudang & Toko', icon: Building2, permission: 'branches:monitor', group: 'operasional' },
     { to: '/orders', label: 'Pesanan Cabang', icon: ClipboardList, permission: 'orders:read', group: 'operasional' },
     { to: '/production', label: 'Produksi & QC', icon: ChefHat, permission: 'production:read', group: 'operasional' },
+    { to: '/raw-materials', label: 'Bahan Baku & HPP', icon: Coins, permission: 'inventory:read', group: 'operasional' },
     { to: '/inventory', label: 'Inventory Gudang', icon: Boxes, permission: 'inventory:read', group: 'operasional' },
     { to: '/shipments', label: 'Surat Jalan (SJ)', icon: Truck, permission: 'shipments:read', group: 'operasional' },
     { to: '/outlets', label: 'Data Outlet', icon: Store, permission: 'outlets:read_basic', group: 'master' },
@@ -125,24 +139,24 @@ export function Layout() {
         end={item.to === '/' || item.to === '/outlet-portal'}
         onClick={() => setMobileOpen(false)}
         className={({ isActive }) =>
-          `group relative flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-[13px] font-semibold transition ${
+          `group relative flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-[13px] font-semibold transition-colors duration-150 ${
             isActive
-              ? 'bg-blue-600/20 text-blue-300 ring-1 ring-blue-500/35 shadow-xs'
-              : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+              ? 'bg-[#2A211A] text-[#FAF7F2] ring-1 ring-[#3D332B]'
+              : 'text-[#C8BEB3] hover:bg-[#231D18] hover:text-[#FAF7F2]'
           }`
         }
       >
         {({ isActive }) => (
           <>
             {isActive && (
-              <span className="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-blue-400" />
+              <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-[#C9921A]" />
             )}
             <span className="flex min-w-0 items-center gap-2.5">
-              <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-blue-400' : 'text-slate-400 group-hover:text-slate-200'}`} />
+              <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-[#C9921A]' : 'text-[#9A8F82] group-hover:text-[#E2C27A]'}`} />
               <span className="truncate">{item.label}</span>
             </span>
             {item.badgeCount && item.badgeCount > 0 ? (
-              <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-emerald-500 px-1.5 font-mono text-[10px] font-bold text-slate-950">
+              <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[#C9921A] px-1.5 font-mono text-[10px] font-bold text-[#1A1613]">
                 {item.badgeCount > 99 ? '99+' : item.badgeCount}
               </span>
             ) : null}
@@ -153,49 +167,47 @@ export function Layout() {
   };
 
   const navContent = (
-    <div className="flex h-full flex-col bg-[#0B1220] text-slate-100">
-      {/* WMS Company Brand Header */}
-      <div className="flex items-center gap-3 border-b border-slate-800/90 px-4 py-4">
+    <div className="flex h-full flex-col bg-[#1A1613] text-[#FAF7F2]">
+      <div className="flex items-center gap-3 border-b border-[#2A211A] px-4 py-4">
         <img
           src="/jcf-logo.png"
           alt="Jakarta Cheese Factory"
-          className="h-10 w-10 shrink-0 rounded-lg border border-slate-700/80 bg-[#141414] object-cover"
+          className="h-9 w-9 shrink-0 rounded-lg border border-[#3D332B] bg-[#14110F] object-cover"
         />
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
-            <p className="truncate text-sm font-extrabold tracking-tight text-white">
+            <p className="truncate text-sm font-bold tracking-tight text-[#FAF7F2]">
               CheeseOps
             </p>
-            <span className="rounded bg-slate-800 px-1.5 py-0.2 font-mono text-[9px] font-bold tracking-wider text-slate-300 ring-1 ring-slate-700">
+            <span className="rounded bg-[#2A211A] px-1.5 py-0.2 font-mono text-[9px] font-semibold tracking-wider text-[#E2C27A] ring-1 ring-[#3D332B]">
               WMS
             </span>
           </div>
-          <p className="truncate text-[11px] font-medium text-slate-400">
+          <p className="truncate text-[11px] font-medium text-[#A69B8F]">
             {settings?.company_name || 'Jakarta Cheese Factory'}
           </p>
         </div>
       </div>
 
-      {/* Site Identifier Pill */}
-      <div className="mx-3 mt-3 flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-[10px]">
-        <span className="flex items-center gap-1.5 font-semibold text-slate-400">
+      <div className="mx-3 mt-3 flex items-center justify-between rounded-lg border border-[#2A211A] bg-[#231D18] px-3 py-1.5 text-[10px]">
+        <span className="flex items-center gap-1.5 font-semibold text-[#D6CEC4]">
           {user?.outlet_code ? (
             <>
-              <Store className="h-3 w-3 text-slate-400" /> CABANG: {user.outlet_code}
+              <Store className="h-3 w-3 text-[#C9921A]" /> CABANG: {user.outlet_code}
             </>
           ) : (
             <>
-              <Building2 className="h-3 w-3 text-slate-400" /> SITE: CENTRAL-JKT
+              <Building2 className="h-3 w-3 text-[#C9921A]" /> SITE: CENTRAL-JKT
             </>
           )}
         </span>
-        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" title="Lokasi Aktif" />
+        <span className="h-1.5 w-1.5 rounded-full bg-[#C9921A]" title="Lokasi Aktif" />
       </div>
 
       <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4" aria-label="Menu utama WMS">
         {opItems.length > 0 && (
-          <div className="space-y-1">
-            <p className="px-3 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+          <div className="space-y-0.5">
+            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8F8478]">
               Operasional WMS
             </p>
             {opItems.map(renderNavItem)}
@@ -203,8 +215,8 @@ export function Layout() {
         )}
 
         {masterItems.length > 0 && (
-          <div className="space-y-1">
-            <p className="px-3 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+          <div className="space-y-0.5">
+            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8F8478]">
               Data Master
             </p>
             {masterItems.map(renderNavItem)}
@@ -212,37 +224,37 @@ export function Layout() {
         )}
 
         {commItems.length > 0 && (
-          <div className="space-y-1">
-            <p className="px-3 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+          <div className="space-y-0.5">
+            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8F8478]">
               Laporan & Komunikasi
             </p>
             {commItems.map(renderNavItem)}
           </div>
         )}
 
-        <div className="space-y-1 border-t border-slate-800/80 pt-3">
-          <p className="px-3 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+        <div className="space-y-0.5 border-t border-[#2A211A] pt-3">
+          <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8F8478]">
             Akun & Kontrol
           </p>
           <NavLink
             to="/profile"
             onClick={() => setMobileOpen(false)}
             className={({ isActive }) =>
-              `group relative flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-[13px] font-semibold transition ${
+              `group relative flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-semibold transition-colors duration-150 ${
                 isActive
-                  ? 'bg-blue-600/20 text-blue-300 ring-1 ring-blue-500/35'
-                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  ? 'bg-[#2A211A] text-[#FAF7F2] ring-1 ring-[#3D332B]'
+                  : 'text-[#C8BEB3] hover:bg-[#231D18] hover:text-[#FAF7F2]'
               }`
             }
           >
             {({ isActive }) => (
               <>
                 {isActive && (
-                  <span className="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-blue-400" />
+                  <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-[#C9921A]" />
                 )}
                 <UserCog
                   className={`h-4 w-4 shrink-0 ${
-                    isActive ? 'text-blue-400' : 'text-slate-400 group-hover:text-slate-200'
+                    isActive ? 'text-[#C9921A]' : 'text-[#9A8F82] group-hover:text-[#E2C27A]'
                   }`}
                 />
                 <span className="truncate">{canEditProfile ? 'Profil Saya' : 'Info Akun (Viewer)'}</span>
@@ -255,28 +267,28 @@ export function Layout() {
               to="/settings"
               onClick={() => setMobileOpen(false)}
               className={({ isActive }) =>
-                `group relative flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-[13px] font-semibold transition ${
+                `group relative flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-semibold transition-colors duration-150 ${
                   isActive
-                    ? 'bg-blue-600/20 text-blue-300 ring-1 ring-blue-500/35'
-                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                    ? 'bg-[#2A211A] text-[#FAF7F2] ring-1 ring-[#3D332B]'
+                    : 'text-[#C8BEB3] hover:bg-[#231D18] hover:text-[#FAF7F2]'
                 }`
               }
             >
               {({ isActive }) => (
                 <>
                   {isActive && (
-                    <span className="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-blue-400" />
+                    <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-[#C9921A]" />
                   )}
                   {isMaster ? (
                     <ShieldCheck
                       className={`h-4 w-4 shrink-0 ${
-                        isActive ? 'text-blue-400' : 'text-slate-400 group-hover:text-slate-200'
+                        isActive ? 'text-[#C9921A]' : 'text-[#9A8F82] group-hover:text-[#E2C27A]'
                       }`}
                     />
                   ) : (
                     <Settings
                       className={`h-4 w-4 shrink-0 ${
-                        isActive ? 'text-blue-400' : 'text-slate-400 group-hover:text-slate-200'
+                        isActive ? 'text-[#C9921A]' : 'text-[#9A8F82] group-hover:text-[#E2C27A]'
                       }`}
                     />
                   )}
@@ -288,9 +300,8 @@ export function Layout() {
         </div>
       </nav>
 
-      {/* Sidebar User Card */}
-      <div className="border-t border-slate-800/90 p-3.5">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-3">
+      <div className="border-t border-[#2A211A] p-3.5">
+        <div className="rounded-lg border border-[#2A211A] bg-[#231D18] p-3">
           <Link
             to="/profile"
             onClick={() => setMobileOpen(false)}
@@ -304,17 +315,17 @@ export function Layout() {
               showPresence
             />
             <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-bold text-slate-100 transition group-hover:text-blue-300">
+              <p className="truncate text-xs font-bold text-[#FAF7F2] transition-colors group-hover:text-[#E2C27A]">
                 {user?.full_name}
               </p>
-              <p className="truncate font-mono text-[10px] text-slate-400">{user?.email}</p>
+              <p className="truncate font-mono text-[10px] text-[#A69B8F]">{user?.email}</p>
             </div>
           </Link>
           <div className="mt-2 flex flex-wrap gap-1">
             {user?.roles.map((r) => (
               <span
                 key={r}
-                className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 ring-1 ring-slate-700/80"
+                className="inline-flex items-center gap-1 rounded bg-[#2A211A] px-1.5 py-0.5 text-[10px] font-semibold text-[#E2C27A] ring-1 ring-[#3D332B]"
               >
                 {ROLE_LABELS[r]}
               </span>
@@ -323,7 +334,7 @@ export function Layout() {
           <button
             type="button"
             onClick={() => void logout()}
-            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/50 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-white"
+            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#3D332B] bg-[#1A1613] px-2.5 py-1.5 text-xs font-semibold text-[#D6CEC4] transition-colors hover:border-[#C9921A] hover:text-[#FAF7F2]"
           >
             <LogOut className="h-3.5 w-3.5" /> Keluar Sesi
           </button>
@@ -333,24 +344,22 @@ export function Layout() {
   );
 
   return (
-    <div className="flex min-h-screen bg-[#F1F5F9]">
-      {/* Desktop Sidebar */}
-      <aside className="no-print hidden w-64 shrink-0 bg-[#0B1220] shadow-xl lg:block">
-        <div className="sticky top-0 h-screen">{navContent}</div>
+    <div className="flex h-screen overflow-hidden bg-[#F4EFE8] print:h-auto print:overflow-visible">
+      <aside className="no-print hidden h-screen w-64 shrink-0 border-r border-[#2A211A] bg-[#1A1613] lg:block">
+        <div className="h-full">{navContent}</div>
       </aside>
 
-      {/* Mobile Drawer */}
       {mobileOpen && (
         <div className="no-print fixed inset-0 z-50 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs"
+            className="wms-backdrop-enter fixed inset-0 bg-[#1A1613]/65"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="relative z-10 w-64 bg-[#0B1220] shadow-2xl">
+          <aside className="relative z-10 w-64 bg-[#1A1613] border-r border-[#2A211A]">
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
-              className="absolute right-3 top-4 rounded-lg p-1 text-slate-400 hover:text-white"
+              className="absolute right-3 top-4 rounded-lg p-1 text-[#A69B8F] hover:text-[#FAF7F2]"
               aria-label="Tutup menu"
             >
               <X className="h-5 w-5" />
@@ -360,72 +369,83 @@ export function Layout() {
         </div>
       )}
 
-      {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="no-print sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-slate-200/90 bg-white/95 px-4 py-3 shadow-2xs backdrop-blur-md lg:px-7">
+      <div className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden print:h-auto print:overflow-visible">
+        <header className="no-print z-20 flex shrink-0 items-center justify-between gap-3 border-b border-[#DDD4C7] bg-[#FAF7F2] px-4 py-3 lg:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-100 lg:hidden"
+              aria-expanded={mobileOpen}
+              className="rounded-lg border border-[#DDD4C7] bg-white p-2 text-[#1E1A16] transition-colors hover:bg-[#ECE5DC] lg:hidden"
               aria-label="Buka menu navigasi"
             >
               <Menu className="h-5 w-5" />
             </button>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                <span className="text-blue-600">WMS</span>
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#7A7065]">
+                <span className="text-[#8E640E]">JCF WMS</span>
                 <ChevronRight className="h-3 w-3" />
                 <span>{routeMeta.module}</span>
               </div>
-              <p className="truncate text-sm font-extrabold text-slate-900">
+              <p className="truncate text-[15px] font-bold tracking-tight text-[#1E1A16]">
                 {routeMeta.title}
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {/* Live Jakarta WIB Clock */}
-            <div className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600 md:inline-flex">
-              <Clock className="h-3.5 w-3.5 text-slate-500" />
+            <div className="hidden items-center gap-1.5 rounded-lg border border-[#DDD4C7] bg-white px-3 py-1.5 text-xs text-[#5E564C] md:inline-flex">
+              <Clock className="h-3.5 w-3.5 text-[#8E640E]" />
               <span className="font-medium">{todayLabel}</span>
-              <span className="text-slate-300">·</span>
-              <span className="font-mono font-bold text-slate-900">{wibTime} WIB</span>
+              <span className="text-[#DDD4C7]">/</span>
+              <span className="font-mono font-semibold text-[#1E1A16]">{wibTime} WIB</span>
             </div>
 
             <Link
               to="/chat"
-              className="relative inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50"
+              className="relative inline-flex items-center gap-1.5 rounded-lg border border-[#DDD4C7] bg-white px-3 py-1.5 text-xs font-semibold text-[#1E1A16] transition-colors hover:border-[#C9921A] hover:bg-[#FAF7F2]"
             >
-              <MessageSquare className="h-3.5 w-3.5 text-slate-500" />
+              <MessageSquare className="h-3.5 w-3.5 text-[#8E640E]" />
               <span className="hidden sm:inline">Chat</span>
               {unreadChatCount > 0 && (
-                <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-600 px-1 font-mono text-[10px] font-bold text-white">
+                <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#1E1A16] px-1 font-mono text-[10px] font-semibold text-[#F4D078]">
                   {unreadChatCount}
                 </span>
               )}
             </Link>
-
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold ${
-                connected
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-amber-200 bg-amber-50 text-amber-800'
-              }`}
-              title="Sinkronisasi realtime otomatis tanpa refresh antar akun"
-            >
-              <Radio className={`h-3.5 w-3.5 ${connected ? 'text-emerald-600 animate-pulse' : 'text-amber-600'}`} />
-              <span className="hidden sm:inline">
-                {connected ? `Live · ${onlineCount} Online` : 'Menghubungkan...'}
-              </span>
-              <span className="sm:hidden">{connected ? `${onlineCount} On` : '...'}</span>
-            </span>
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 lg:px-7">
-          <Outlet />
-        </main>
+        <div className="flex-1 overflow-y-scroll [scrollbar-gutter:stable] print:overflow-visible">
+          <main
+            key={location.pathname}
+            className="mx-auto w-full max-w-[1400px] px-4 py-6 lg:px-8"
+          >
+            <Outlet />
+          </main>
+        </div>
+
+        <footer className="no-print z-30 flex shrink-0 justify-center border-t border-[#DDD4C7] bg-[#FFFFFF] px-4 py-2.5">
+          <a
+            href="https://daysheet.id"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 rounded-full border border-[#DDD4C7] bg-[#FAF7F2] px-4 py-1.5 text-[11px] font-semibold text-[#5E564C] transition-colors hover:border-[#C9921A] hover:text-[#1E1A16]"
+            title="Kunjungi website resmi DaySheet.id"
+          >
+            <img
+              src="/daysheet-logo.png"
+              alt="DaySheet.id"
+              className="h-5 w-5 rounded-full border border-[#DDD4C7] bg-white object-contain p-0.5"
+            />
+            <span>
+              Copyright &copy; {new Date().getFullYear()} by{' '}
+              <strong className="font-bold text-teal-800 underline-offset-2 hover:underline">
+                DaySheet.id
+              </strong>
+            </span>
+          </a>
+        </footer>
       </div>
     </div>
   );

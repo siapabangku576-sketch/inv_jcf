@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowDownUp, History, Plus, RotateCcw, Search, SlidersHorizontal } from 'lucide-react';
+import { ArrowDownUp, History, Plus, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import type {
   InventoryBalance,
   InventoryMovement,
@@ -17,6 +17,9 @@ import {
   Modal,
   MovementTypeBadge,
   PaginationBar,
+  SearchableSelect,
+  SearchInput,
+  SingleSelect,
   StockStatusBadge,
   useToast,
 } from '../components/UiPrimitives.tsx';
@@ -200,71 +203,70 @@ export function InventoryPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setPage(1);
-              }}
-              placeholder={tab === 'balances' ? 'Cari produk atau SKU...' : 'Cari produk, ref, pelaku...'}
-              className="rounded-xl border border-[#E2DACB] bg-[#FAF8F4] py-2 pl-8 pr-3 text-xs outline-none focus:border-amber-500 focus:bg-white"
-            />
-          </div>
+          <SearchInput
+            value={search}
+            onChange={(v) => {
+              setSearch(v);
+              setPage(1);
+            }}
+            placeholder={tab === 'balances' ? 'Cari produk kue atau SKU...' : 'Cari produk, ref, pelaku...'}
+            resultCount={tab === 'balances' ? balances?.total : movements?.total}
+            className="min-w-[230px]"
+          />
 
           {tab === 'balances' ? (
-            <select
-              aria-label="Filter status stok"
+            <SingleSelect
+              ariaLabel="Filter status stok"
+              prefixLabel="Status"
+              className="min-w-[175px]"
               value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
+              onChange={(v) => {
+                setStatusFilter(v);
                 setPage(1);
               }}
-              className="rounded-xl border border-[#E2DACB] bg-white px-3 py-2 text-xs font-medium text-stone-700"
-            >
-              <option value="">Semua Status</option>
-              <option value="AMAN">AMAN</option>
-              <option value="MENIPIS">MENIPIS</option>
-              <option value="HABIS">HABIS</option>
-            </select>
+              options={[
+                { value: '', label: 'Semua Status' },
+                { value: 'AMAN', label: 'AMAN', dotColor: 'emerald' },
+                { value: 'MENIPIS', label: 'MENIPIS', dotColor: 'amber' },
+                { value: 'HABIS', label: 'HABIS', dotColor: 'rose' },
+              ]}
+            />
           ) : (
             <>
-              <select
-                aria-label="Filter jenis movement"
+              <SingleSelect
+                ariaLabel="Filter jenis movement"
+                prefixLabel="Jenis"
+                className="min-w-[190px]"
                 value={movTypeFilter}
-                onChange={(e) => {
-                  setMovTypeFilter(e.target.value as InventoryMovementType | '');
+                onChange={(v) => {
+                  setMovTypeFilter(v as InventoryMovementType | '');
                   setPage(1);
                 }}
-                className="rounded-xl border border-[#E2DACB] bg-white px-3 py-2 text-xs font-medium text-stone-700"
-              >
-                <option value="">Semua Jenis</option>
-                <option value="opening">Saldo Awal</option>
-                <option value="production_good">Produksi Bagus</option>
-                <option value="shipment">Dispatch SJ</option>
-                <option value="adjustment_in">Adj Masuk</option>
-                <option value="adjustment_out">Adj Keluar</option>
-                <option value="return_in">Retur Masuk</option>
-                <option value="correction">Koreksi</option>
-              </select>
-              <select
-                aria-label="Filter penginput movement"
+                options={[
+                  { value: '', label: 'Semua Jenis' },
+                  { value: 'opening', label: 'Saldo Awal', dotColor: 'slate' },
+                  { value: 'production_good', label: 'Produksi Bagus', dotColor: 'emerald' },
+                  { value: 'shipment', label: 'Dispatch SJ', dotColor: 'amber' },
+                  { value: 'adjustment_in', label: 'Adj Masuk', dotColor: 'sky' },
+                  { value: 'adjustment_out', label: 'Adj Keluar', dotColor: 'rose' },
+                  { value: 'return_in', label: 'Retur Masuk', dotColor: 'gold' },
+                  { value: 'correction', label: 'Koreksi', dotColor: 'slate' },
+                ]}
+              />
+              <SingleSelect
+                ariaLabel="Filter penginput movement"
+                prefixLabel="Pelaku"
+                className="min-w-[190px]"
                 value={createdByFilter}
-                onChange={(e) => {
-                  setCreatedByFilter(e.target.value);
+                onChange={(v) => {
+                  setCreatedByFilter(v);
                   setPage(1);
                 }}
-                className="rounded-xl border border-[#E2DACB] bg-white px-3 py-2 text-xs font-medium text-stone-700"
-              >
-                <option value="">Semua Pelaku</option>
-                {usersDir.map((u) => (
-                  <option key={u.user_id} value={u.user_id}>
-                    {u.full_name}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: 'Semua Pelaku' },
+                  ...usersDir.map((u) => ({ value: u.user_id, label: u.full_name })),
+                ]}
+              />
             </>
           )}
         </div>
@@ -318,11 +320,11 @@ export function InventoryPage() {
                             )}
                             <div>
                               <p className="font-semibold text-stone-900">{b.product_name}</p>
-                              <p className="font-mono text-[11px] text-stone-400">{b.sku || '—'}</p>
+                              <p className="font-mono text-[11px] text-stone-400">{b.sku || '-'}</p>
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3.5 text-xs text-stone-600">{b.category_name || '—'}</td>
+                        <td className="px-4 py-3.5 text-xs text-stone-600">{b.category_name || '-'}</td>
                         <td className="px-4 py-3.5 text-right font-mono text-base font-bold text-stone-900 tabular-nums">
                           {b.on_hand} <span className="text-xs font-normal text-stone-400">{b.base_unit}</span>
                         </td>
@@ -496,20 +498,20 @@ export function InventoryPage() {
           )}
 
           <div>
-            <label className="block text-xs font-bold text-stone-700">Produk *</label>
-            <select
-              required
+            <label className="mb-1 block text-xs font-bold text-stone-700">Produk *</label>
+            <SearchableSelect
+              options={allBalancesForSelect.map((b) => ({
+                value: b.product_id,
+                label: b.product_name,
+                badge: b.sku ?? undefined,
+                sublabel: `Saldo: ${b.on_hand} ${b.base_unit} · Bebas: ${b.free_stock}`,
+                imageUrl: b.image_url,
+              }))}
               value={adjProductId}
-              onChange={(e) => setAdjProductId(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-[#DDD4C4] px-3 py-2 text-sm"
-            >
-              <option value="">— Pilih Produk —</option>
-              {allBalancesForSelect.map((b) => (
-                <option key={b.product_id} value={b.product_id}>
-                  {b.product_name} (Saldo: {b.on_hand} {b.base_unit})
-                </option>
-              ))}
-            </select>
+              onChange={setAdjProductId}
+              placeholder="Cari & pilih produk kue..."
+              emptyText="Produk tidak ditemukan"
+            />
             {selectedBalance && (
               <p className="mt-1 text-xs text-stone-500">
                 Saldo saat ini: <strong className="font-mono text-stone-900">{selectedBalance.on_hand} {selectedBalance.base_unit}</strong> ·
@@ -547,7 +549,7 @@ export function InventoryPage() {
 
           {needsSupervisor && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
-              Adjustment melebihi ambang batas ({threshold} unit) — hanya dapat disetujui langsung oleh Master, Admin, atau Supervisor.
+              Adjustment melebihi ambang batas ({threshold} unit): hanya dapat disetujui langsung oleh Master, Admin, atau Supervisor.
             </div>
           )}
 

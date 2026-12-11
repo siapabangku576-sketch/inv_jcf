@@ -9,11 +9,16 @@ import {
   ChefHat,
   ClipboardList,
   Clock,
+  Download,
   PackageCheck,
+  Percent,
   PieChart,
-  Radio,
+  Printer,
   RefreshCw,
+  ShieldAlert,
   Store,
+  Target,
+  TrendingDown,
   TrendingUp,
   Truck,
 } from 'lucide-react';
@@ -22,20 +27,21 @@ import type {
   DashboardSummary,
   OrderOperationalStatus,
 } from '@shared/types.ts';
-import { formatJakartaDate, formatJakartaDateTime, getJakartaDateParts } from '@shared/utils.ts';
-import { apiRequest } from '../lib/api.ts';
-import { useRealtime, useRealtimeData } from '../context/RealtimeContext.tsx';
+import { formatIdr, formatJakartaDate, formatJakartaDateTime, getJakartaDateParts } from '@shared/utils.ts';
+import { apiRequest, ApiError, downloadDashboardPdf } from '../lib/api.ts';
+import { useRealtimeData } from '../context/RealtimeContext.tsx';
 import {
   AuthorBadge,
   OrderStatusBadge,
   PaginationBar,
+  ProgressBar,
+  SearchInput,
   ShipmentStatusBadge,
   StockStatusBadge,
+  useToast,
 } from '../components/UiPrimitives.tsx';
 
-// =========================================================================
-// SVG DONUT CHART COMPONENT (Smooth, Interactive, Crisp)
-// =========================================================================
+/* Interactive SVG donut chart */
 interface DonutSlice {
   key: string;
   label: string;
@@ -151,15 +157,12 @@ function InteractiveDonutChart({
   );
 }
 
-// =========================================================================
-// SVG MULTI-SERIES TREND BAR CHART (Pesanan vs Produksi vs Pengiriman)
-// =========================================================================
+/* Multi-series trend bar chart (PO vs Produksi Bagus vs Reject) */
 function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [visible, setVisible] = useState({
     ordered: true,
     good: true,
-    shipped: true,
     reject: true,
   });
 
@@ -169,20 +172,19 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
       Math.max(
         visible.ordered ? d.ordered_qty : 0,
         visible.good ? d.good_qty : 0,
-        visible.shipped ? d.shipped_qty : 0,
         visible.reject ? d.reject_qty : 0
       )
     )
   );
-  // Nice rounded upper grid bound
+  // Nice rounded upper grid bound with headroom for numeric labels above bars
   const niceMax = Math.ceil(maxVal / 10) * 10;
   const gridSteps = [0, 0.25, 0.5, 0.75, 1];
 
-  const chartW = 720;
-  const chartH = 220;
-  const padL = 40;
+  const chartW = 760;
+  const chartH = 250;
+  const padL = 42;
   const padR = 16;
-  const padT = 14;
+  const padT = 26;
   const padB = 34;
   const plotW = chartW - padL - padR;
   const plotH = chartH - padT - padB;
@@ -191,11 +193,14 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
   const activeSeriesCount =
     (visible.ordered ? 1 : 0) +
     (visible.good ? 1 : 0) +
-    (visible.shipped ? 1 : 0) +
     (visible.reject ? 1 : 0);
-  const barW = Math.max(4, Math.min(13, (groupW - 10) / Math.max(activeSeriesCount, 1)));
+  const barW = Math.max(8, Math.min(18, (groupW - 14) / Math.max(activeSeriesCount, 1)));
 
   const activeDay = hoveredIdx !== null ? data[hoveredIdx] : data[data.length - 1];
+  const activeDayRejPct =
+    activeDay && activeDay.good_qty + activeDay.reject_qty > 0
+      ? Math.round((activeDay.reject_qty / (activeDay.good_qty + activeDay.reject_qty)) * 1000) / 10
+      : 0;
 
   const toggleSeries = (k: keyof typeof visible) => {
     setVisible((prev) => ({ ...prev, [k]: !prev[k] }));
@@ -207,9 +212,8 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {[
-            { k: 'ordered' as const, label: 'Pesanan (PO)', color: '#D97706' },
+            { k: 'ordered' as const, label: 'Pesanan (PO)', color: '#2563EB' },
             { k: 'good' as const, label: 'Produksi Bagus', color: '#059669' },
-            { k: 'shipped' as const, label: 'Pengiriman (SJ)', color: '#0284C7' },
             { k: 'reject' as const, label: 'Reject QC', color: '#E11D48' },
           ].map((s) => (
             <button
@@ -231,17 +235,18 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
         {activeDay && (
           <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#EFEAE0] bg-[#FAF8F4] px-3 py-1.5 text-[11px]">
             <span className="font-bold text-stone-900">{activeDay.label}:</span>
-            <span className="font-mono font-bold text-amber-700">PO {activeDay.ordered_qty}</span>
-            <span className="font-mono font-bold text-emerald-700">Prod {activeDay.good_qty}</span>
-            <span className="font-mono font-bold text-sky-700">Kirim {activeDay.shipped_qty}</span>
-            <span className="font-mono font-bold text-rose-700">Rej {activeDay.reject_qty}</span>
+            <span className="font-mono font-bold text-blue-700">PO {activeDay.ordered_qty}</span>
+            <span className="font-mono font-bold text-emerald-700">Produksi {activeDay.good_qty}</span>
+            <span className="font-mono font-bold text-rose-700">
+              Reject {activeDay.reject_qty} ({activeDayRejPct}%)
+            </span>
           </div>
         )}
       </div>
 
       {/* Responsive SVG Canvas */}
       <div className="w-full overflow-x-auto">
-        <svg viewBox={`0 0 ${chartW} ${chartH}`} className="h-56 w-full min-w-[520px]">
+        <svg viewBox={`0 0 ${chartW} ${chartH}`} className="h-64 w-full min-w-[560px]">
           {/* Gridlines & Y labels */}
           {gridSteps.map((step) => {
             const val = Math.round(niceMax * step);
@@ -253,7 +258,7 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
                   y1={y}
                   x2={chartW - padR}
                   y2={y}
-                  stroke={step === 0 ? '#D6CEC0' : '#F0EAE0'}
+                  stroke={step === 0 ? '#CBD5E1' : '#EFEAE0'}
                   strokeDasharray={step === 0 ? undefined : '3 3'}
                 />
                 <text
@@ -268,17 +273,17 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
             );
           })}
 
-          {/* Grouped Bars per Day */}
+          {/* Grouped Bars per Day with Numeric Value Labels on Top */}
           {data.map((d, idx) => {
             const cx = padL + idx * groupW + groupW / 2;
             const isHover = hoveredIdx === idx;
-            const bars: Array<{ key: string; val: number; color: string }> = [];
-            if (visible.ordered) bars.push({ key: 'o', val: d.ordered_qty, color: '#D97706' });
-            if (visible.good) bars.push({ key: 'g', val: d.good_qty, color: '#059669' });
-            if (visible.shipped) bars.push({ key: 's', val: d.shipped_qty, color: '#0284C7' });
-            if (visible.reject) bars.push({ key: 'r', val: d.reject_qty, color: '#E11D48' });
+            const bars: Array<{ key: string; val: number; color: string; textColor: string }> = [];
+            if (visible.ordered) bars.push({ key: 'o', val: d.ordered_qty, color: '#2563EB', textColor: '#1D4ED8' });
+            if (visible.good) bars.push({ key: 'g', val: d.good_qty, color: '#059669', textColor: '#047857' });
+            if (visible.reject) bars.push({ key: 'r', val: d.reject_qty, color: '#E11D48', textColor: '#BE123C' });
 
-            const totalBarsW = bars.length * barW + Math.max(bars.length - 1, 0) * 2;
+            const gap = 3;
+            const totalBarsW = bars.length * barW + Math.max(bars.length - 1, 0) * gap;
             const startX = cx - totalBarsW / 2;
 
             return (
@@ -290,39 +295,52 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
               >
                 <rect
                   x={padL + idx * groupW + 2}
-                  y={padT}
+                  y={padT - 8}
                   width={Math.max(groupW - 4, 8)}
-                  height={plotH}
+                  height={plotH + 8}
                   rx="6"
-                  fill={isHover ? '#FEF3C7' : 'transparent'}
-                  opacity={isHover ? 0.45 : 0}
+                  fill={isHover ? '#EFF6FF' : 'transparent'}
+                  opacity={isHover ? 0.7 : 0}
                 />
                 {bars.map((b, bIdx) => {
-                  const h = niceMax > 0 ? (b.val / niceMax) * plotH : 0;
-                  const x = startX + bIdx * (barW + 2);
+                  const rawH = niceMax > 0 ? (b.val / niceMax) * plotH : 0;
+                  const h = Math.max(rawH, b.val > 0 ? 4 : 0);
+                  const x = startX + bIdx * (barW + gap);
                   const y = padT + plotH - h;
                   return (
-                    <rect
-                      key={b.key}
-                      x={x}
-                      y={y}
-                      width={barW}
-                      height={Math.max(h, b.val > 0 ? 3 : 0)}
-                      rx="3"
-                      fill={b.color}
-                      opacity={hoveredIdx !== null && !isHover ? 0.5 : 0.95}
-                      className="transition-all duration-200"
-                    />
+                    <g key={b.key}>
+                      <rect
+                        x={x}
+                        y={y}
+                        width={barW}
+                        height={h}
+                        rx="3"
+                        fill={b.color}
+                        opacity={hoveredIdx !== null && !isHover ? 0.5 : 0.95}
+                        className="transition-all duration-200"
+                      />
+                      {b.val > 0 && (
+                        <text
+                          x={x + barW / 2}
+                          y={Math.max(y - 4, 11)}
+                          textAnchor="middle"
+                          fill={b.textColor}
+                          className="font-mono text-[9.5px] font-extrabold"
+                        >
+                          {b.val}
+                        </text>
+                      )}
+                    </g>
                   );
                 })}
-                {/* Show X label (every day if <=10, every 2nd if >10) */}
-                {(data.length <= 10 || idx % 2 === 0 || idx === data.length - 1) && (
+                {/* Show X label (every day if <=12, every 2nd if >12) */}
+                {(data.length <= 12 || idx % 2 === 0 || idx === data.length - 1) && (
                   <text
                     x={cx}
                     y={chartH - 10}
                     textAnchor="middle"
                     className={`font-mono text-[10px] ${
-                      isHover ? 'fill-stone-900 font-bold' : 'fill-stone-500'
+                      isHover ? 'fill-slate-900 font-bold' : 'fill-stone-500'
                     }`}
                   >
                     {d.label}
@@ -339,19 +357,45 @@ function DailyTrendChart({ data }: { data: DashboardDailyPoint[] }) {
 
 export function DashboardPage() {
   const navigate = useNavigate();
-  const { onlineCount, connected } = useRealtime();
+  const { pushToast } = useToast();
   const today = getJakartaDateParts().isoDate;
   const [dateFrom, setDateFrom] = useState(`${today.slice(0, 7)}-01`);
   const [dateTo, setDateTo] = useState(today);
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Pagination for compact feed panels
   const [lowStockPage, setLowStockPage] = useState(1);
   const [shipPage, setShipPage] = useState(1);
   const [actPage, setActPage] = useState(1);
+  const [lossFilter, setLossFilter] = useState<'all' | 'production' | 'raw_material' | 'branch_warehouse'>('all');
+  const [lossSearch, setLossSearch] = useState('');
+  const [lossPage, setLossPage] = useState(1);
   const PANEL_SIZE = 5;
+  const LOSS_PAGE_SIZE = 6;
+
+  const handleDownloadDashboardPdf = async () => {
+    if (downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      await downloadDashboardPdf(dateFrom, dateTo, 'A4_LANDSCAPE');
+      pushToast({
+        type: 'success',
+        title: 'PDF Dashboard berhasil diunduh',
+        description: `Periode ${formatJakartaDate(dateFrom)} – ${formatJakartaDate(dateTo)} (A4 Landscape)`,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Gagal mengunduh PDF Dashboard',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan',
+      });
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -372,9 +416,12 @@ export function DashboardPage() {
     void load();
   }, [load]);
 
-  useRealtimeData(['orders', 'production', 'inventory', 'shipments', 'outlets', 'products'], () => {
-    void load();
-  });
+  useRealtimeData(
+    ['orders', 'production', 'inventory', 'shipments', 'outlets', 'products', 'raw_materials', 'outlet_inventory'],
+    () => {
+      void load();
+    }
+  );
 
   const lowStockList = data?.low_stock_items ?? [];
   const lowStockTotalPages = Math.max(Math.ceil(lowStockList.length / PANEL_SIZE), 1);
@@ -429,6 +476,42 @@ export function DashboardPage() {
     ...(data?.product_stock_bars ?? []).map((p) => Math.max(p.on_hand, p.minimum_stock))
   );
 
+  // Filtered Loss & Shrinkage Audit Events (Master & Supervisor only)
+  const lossReport = data?.loss_report;
+  const filteredLossEvents = (lossReport?.events ?? []).filter((ev) => {
+    if (lossFilter === 'production' && ev.source !== 'production_reject') return false;
+    if (
+      lossFilter === 'raw_material' &&
+      ev.source !== 'raw_material_so_loss' &&
+      ev.source !== 'raw_material_waste'
+    ) {
+      return false;
+    }
+    if (
+      lossFilter === 'branch_warehouse' &&
+      ev.source !== 'branch_loss' &&
+      ev.source !== 'branch_waste' &&
+      ev.source !== 'warehouse_loss'
+    ) {
+      return false;
+    }
+    const q = lossSearch.trim().toLowerCase();
+    if (
+      q &&
+      !`${ev.event_date} ${ev.source_label} ${ev.location} ${ev.ref_no} ${ev.item_name} ${ev.reason ?? ''} ${ev.pic_name}`
+        .toLowerCase()
+        .includes(q)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const lossTotalPages = Math.max(Math.ceil(filteredLossEvents.length / LOSS_PAGE_SIZE), 1);
+  const pagedLossEvents = filteredLossEvents.slice(
+    (lossPage - 1) * LOSS_PAGE_SIZE,
+    lossPage * LOSS_PAGE_SIZE
+  );
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -437,16 +520,12 @@ export function DashboardPage() {
           <h1 className="text-2xl font-extrabold tracking-tight text-stone-900">
             Dashboard & Grafik Operasional
           </h1>
-          <p className="mt-1 flex items-center gap-2 text-sm text-stone-500">
-            <span>Visualisasi realtime pesanan cabang, produksi, pemenuhan stok, dan pengiriman.</span>
-            <span className="hidden items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 sm:inline-flex">
-              <Radio className={`h-3 w-3 ${connected ? 'animate-pulse' : ''}`} />
-              {onlineCount} akun online
-            </span>
+          <p className="mt-1 text-sm text-slate-500">
+            Visualisasi realtime pesanan cabang, produksi, pemenuhan stok, dan pengiriman.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="no-print flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5 rounded-xl border border-[#E2DACB] bg-white px-3 py-1.5 text-xs">
             <span className="font-semibold text-stone-500">Periode:</span>
             <input
@@ -467,6 +546,23 @@ export function DashboardPage() {
           </div>
           <button
             type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E2DACB] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+          >
+            <Printer className="h-3.5 w-3.5" />
+            Atur Kertas / Cetak
+          </button>
+          <button
+            type="button"
+            disabled={downloadingPdf}
+            onClick={() => void handleDownloadDashboardPdf()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-3.5 py-2 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014] disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {downloadingPdf ? 'Menyusun PDF...' : 'Download PDF Dashboard'}
+          </button>
+          <button
+            type="button"
             onClick={() => void load()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#E2DACB] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
           >
@@ -484,44 +580,55 @@ export function DashboardPage() {
 
       {data && (
         <>
-          {/* Primary KPI Strip */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {/* Primary KPI Strip (5 Analytical Cards including Dedicated % Reject QC) */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
             <Link
               to="/orders"
-              className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-amber-400 hover:shadow-sm"
+              className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-blue-400 hover:shadow-sm"
             >
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                  PO Aktif
+                <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                  Total Pesanan (PO)
                 </span>
-                <div className="rounded-xl bg-amber-50 p-2 text-amber-700">
+                <div className="rounded-xl bg-blue-50 p-2 text-blue-700">
                   <ClipboardList className="h-4 w-4" />
                 </div>
               </div>
-              <p className="mt-3 font-mono text-3xl font-extrabold text-stone-900 tabular-nums">
-                {data.active_orders}
-              </p>
-              <p className="mt-2 flex items-center justify-between text-xs text-stone-500">
-                <span>
-                  {data.waiting_production} menunggu · {data.in_production} proses
-                </span>
-                <ArrowRight className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
-              </p>
+              <div className="mt-3 flex items-baseline gap-2">
+                <p className="font-mono text-3xl font-extrabold text-stone-900 tabular-nums">
+                  {(data.orders_by_status['Terkirim'] ?? 0) + data.active_orders}
+                </p>
+                <span className="text-xs font-semibold text-stone-400">PO</span>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1 text-[11px] font-bold">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
+                    Done: {data.orders_by_status['Terkirim'] ?? 0}
+                  </span>
+                  <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-amber-800">
+                    Menunggu: {data.waiting_production}
+                  </span>
+                  <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-sky-700">
+                    Proses: {data.in_production + data.ready_to_ship + data.partial_orders}
+                  </span>
+                </div>
+                <ArrowRight className="h-3.5 w-3.5 text-stone-400 transition group-hover:translate-x-0.5" />
+              </div>
             </Link>
 
             <Link
               to="/shipments"
-              className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-amber-400 hover:shadow-sm"
+              className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-emerald-400 hover:shadow-sm"
             >
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                  Siap Kirim & Terkirim Hari Ini
+                <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                  Siap Kirim &amp; SJ
                 </span>
                 <div className="rounded-xl bg-emerald-50 p-2 text-emerald-700">
                   <Truck className="h-4 w-4" />
                 </div>
               </div>
-              <div className="mt-3 flex items-baseline gap-3">
+              <div className="mt-3 flex items-baseline gap-2.5">
                 <p className="font-mono text-3xl font-extrabold text-stone-900 tabular-nums">
                   {data.ready_to_ship}
                 </p>
@@ -530,32 +637,66 @@ export function DashboardPage() {
                 </span>
               </div>
               <p className="mt-2 flex items-center justify-between text-xs text-stone-500">
-                <span>{data.partial_orders} PO pengiriman parsial</span>
+                <span>{data.partial_orders} PO parsial</span>
                 <ArrowRight className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
               </p>
             </Link>
 
             <Link
-              to="/production"
-              className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-amber-400 hover:shadow-sm"
+              to="/production?filter=good"
+              className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-emerald-400 hover:shadow-sm"
             >
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                  Produksi & Reject Periode
+                <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                  Produksi Bagus
                 </span>
-                <div className="rounded-xl bg-sky-50 p-2 text-sky-700">
+                <div className="rounded-xl bg-emerald-50 p-2 text-emerald-700">
                   <ChefHat className="h-4 w-4" />
                 </div>
               </div>
               <div className="mt-3 flex items-baseline gap-2">
-                <p className="font-mono text-3xl font-extrabold text-stone-900 tabular-nums">
+                <p className="font-mono text-3xl font-extrabold text-emerald-700 tabular-nums">
                   {data.period_good_qty}
                 </p>
-                <span className="text-xs font-medium text-stone-500">unit bagus</span>
+                <span className="text-xs font-medium text-stone-500">unit</span>
               </div>
-              <p className="mt-2 flex items-center justify-between text-xs">
-                <span className={data.period_reject_qty > 0 ? 'font-semibold text-rose-700' : 'text-stone-500'}>
-                  Reject: {data.period_reject_qty} ({data.reject_rate_pct}%)
+              <p className="mt-2 flex items-center justify-between text-xs text-stone-500">
+                <span>Lihat khusus list produksi bagus</span>
+                <ArrowRight className="h-3.5 w-3.5 text-stone-400 transition group-hover:translate-x-0.5" />
+              </p>
+            </Link>
+
+            <Link
+              to="/production?filter=reject"
+              className={`group rounded-2xl border bg-white p-5 transition hover:shadow-sm ${
+                data.reject_rate_pct > 5
+                  ? 'border-rose-300 bg-rose-50/30 hover:border-rose-500'
+                  : 'border-[#E8E2D6] hover:border-rose-400'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                  Persentase Reject QC
+                </span>
+                <div className="rounded-xl bg-rose-50 p-2 text-rose-700">
+                  <Percent className="h-4 w-4" />
+                </div>
+              </div>
+              <div className="mt-3 flex items-baseline gap-2">
+                <p className="font-mono text-3xl font-extrabold text-rose-700 tabular-nums">
+                  {data.reject_rate_pct}%
+                </p>
+                <span className="text-xs font-semibold text-rose-600">
+                  ({data.period_reject_qty} unit)
+                </span>
+              </div>
+              <p className="mt-2 flex items-center justify-between text-xs text-stone-500">
+                <span>
+                  {data.reject_rate_pct <= 2
+                    ? 'Kualitas QC sangat baik'
+                    : data.reject_rate_pct <= 5
+                      ? 'Dalam batas toleransi QC'
+                      : 'Perlu evaluasi lini produksi'}
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 text-stone-400 transition group-hover:translate-x-0.5" />
               </p>
@@ -566,8 +707,8 @@ export function DashboardPage() {
               className="group rounded-2xl border border-[#E8E2D6] bg-white p-5 transition hover:border-amber-400 hover:shadow-sm"
             >
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                  Kesehatan Stok Kue
+                <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                  Batas Aman Stok
                 </span>
                 <div
                   className={`rounded-xl p-2 ${
@@ -579,14 +720,14 @@ export function DashboardPage() {
                   <Boxes className="h-4 w-4" />
                 </div>
               </div>
-              <div className="mt-3 flex items-baseline gap-3">
+              <div className="mt-3 flex items-baseline gap-2.5">
                 <p className="font-mono text-3xl font-extrabold text-stone-900 tabular-nums">
                   {data.healthy_stock_count ?? 0}
                   <span className="text-base font-semibold text-stone-400">
                     /{(data.healthy_stock_count ?? 0) + data.low_stock_count + data.out_of_stock_count}
                   </span>
                 </p>
-                <span className="text-xs font-semibold text-emerald-700">produk aman</span>
+                <span className="text-xs font-semibold text-emerald-700">aman</span>
               </div>
               <p className="mt-2 flex items-center justify-between text-xs">
                 <span>
@@ -598,21 +739,384 @@ export function DashboardPage() {
             </Link>
           </div>
 
-          {/* CHART ROW 1: Daily Operational Trend Chart (Full Width) */}
+          {lossReport && (
+            <div className="overflow-hidden rounded-xl border border-[#DDD4C7] bg-white">
+              <div className="border-b border-[#2A211A] bg-[#1A1613] px-5 py-5 text-[#FAF7F2]">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#E6A493]">
+                      Khusus Master &amp; Supervisor / Valuasi HPP Hari Kejadian
+                    </p>
+                    <h2 className="text-lg font-bold tracking-tight text-[#FAF7F2]">
+                      Laporan Kerugian Total &amp; Audit Kehilangan / Reject
+                    </h2>
+                    <p className="max-w-2xl text-xs text-[#C8BEB3]">
+                      Seluruh kerugian dari <strong className="text-[#FAF7F2]">Reject QC Produksi</strong>,{' '}
+                      <strong className="text-[#FAF7F2]">Susut SO / Waste Bahan Baku</strong>, hingga{' '}
+                      <strong className="text-[#FAF7F2]">Hilang / Rusak Cabang &amp; Gudang</strong> otomatis dihitung memakai{' '}
+                      <strong className="text-[#E2C27A]">HPP tepat di hari kejadiannya</strong>.
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#9C3A1F]/70 bg-[#2A1914] px-5 py-3 text-right">
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-[#E6A493]">
+                      Total Kerugian Periode
+                    </p>
+                    <p className="mt-0.5 font-mono text-2xl font-bold text-[#FAF7F2] tabular-nums">
+                      {formatIdr(lossReport.total_loss_idr)}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-[#E6A493]">
+                      {lossReport.total_events} kejadian tercatat ({formatJakartaDate(data.period_start)} s/d {formatJakartaDate(data.period_end)})
+                    </p>
+                  </div>
+                </div>
+
+                {/* 3 Breakdown Loss Categories */}
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] px-4 py-3">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                      <span className="font-bold">Reject QC Produksi</span>
+                      <span className="rounded bg-rose-500/25 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                        {lossReport.production_reject_count} kasus
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-base font-extrabold text-[#F4C954] tabular-nums">
+                      {formatIdr(lossReport.production_reject_loss_idr)}
+                    </p>
+                    <p className="text-[10px] text-zinc-400">Bahan baku FIFO terbuang pada kue reject</p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] px-4 py-3">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                      <span className="font-bold">Susut SO &amp; Waste Bahan</span>
+                      <span className="rounded bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                        {lossReport.raw_material_loss_count} kasus
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-base font-extrabold text-[#F4C954] tabular-nums">
+                      {formatIdr(lossReport.raw_material_loss_idr)}
+                    </p>
+                    <p className="text-[10px] text-zinc-400">Selisih kurang SO &amp; bahan rusak/expired</p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.06] px-4 py-3">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                      <span className="font-bold">Hilang / Rusak Cabang &amp; Gudang</span>
+                      <span className="rounded bg-rose-500/25 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                        {lossReport.branch_and_warehouse_loss_count} kasus
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-base font-extrabold text-[#F4C954] tabular-nums">
+                      {formatIdr(lossReport.branch_and_warehouse_loss_idr)}
+                    </p>
+                    <p className="text-[10px] text-zinc-400">Kue hilang/rusak dinilai HPP hari kejadian</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Filter Tabs & SearchInput */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EFECE4] bg-[#FAF9F5] px-5 py-3">
+                <div className="inline-flex flex-wrap rounded-xl border border-[#E5E0D5] bg-white p-1 text-[11px] font-bold">
+                  {[
+                    { id: 'all' as const, label: `Semua (${lossReport.total_events})` },
+                    { id: 'production' as const, label: `Reject Produksi (${lossReport.production_reject_count})` },
+                    { id: 'raw_material' as const, label: `Bahan Baku (${lossReport.raw_material_loss_count})` },
+                    { id: 'branch_warehouse' as const, label: `Cabang & Gudang (${lossReport.branch_and_warehouse_loss_count})` },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        setLossFilter(f.id);
+                        setLossPage(1);
+                      }}
+                      className={`rounded-lg px-3 py-1.5 transition ${
+                        lossFilter === f.id
+                          ? 'bg-[#141619] text-[#F4C954]'
+                          : 'text-zinc-600 hover:bg-[#FAF9F5]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <SearchInput
+                  value={lossSearch}
+                  onChange={(v) => {
+                    setLossSearch(v);
+                    setLossPage(1);
+                  }}
+                  placeholder="Cari tanggal, cabang, barang, ref, alasan, PIC..."
+                  className="w-full sm:w-80"
+                  resultCount={filteredLossEvents.length}
+                />
+              </div>
+
+              {pagedLossEvents.length === 0 ? (
+                <div className="px-5 py-10 text-center text-xs text-zinc-500">
+                  <TrendingDown className="mx-auto mb-2 h-6 w-6 text-emerald-500" />
+                  Tidak ada catatan kerugian atau kehilangan pada periode &amp; filter ini.
+                </div>
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[#EFECE4] bg-[#FAF9F5] text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                        <tr>
+                          <th className="px-4 py-3">Kapan Kejadian</th>
+                          <th className="px-4 py-3">Kategori &amp; Lokasi</th>
+                          <th className="px-4 py-3">Barang / Bahan &amp; Ref</th>
+                          <th className="px-4 py-3 text-right">Qty</th>
+                          <th className="px-4 py-3 text-right">HPP Hari Itu</th>
+                          <th className="px-4 py-3 text-right">Total Kerugian (Rp)</th>
+                          <th className="px-4 py-3">Alasan &amp; PIC</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#F1EEE7]">
+                        {pagedLossEvents.map((ev) => {
+                          const badgeCls =
+                            ev.source === 'production_reject'
+                              ? 'border-rose-200 bg-rose-50 text-rose-700'
+                              : ev.source === 'raw_material_so_loss' || ev.source === 'raw_material_waste'
+                                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                : 'border-red-200 bg-red-50 text-red-700';
+                          return (
+                            <tr key={ev.id} className="hover:bg-rose-50/25">
+                              <td className="whitespace-nowrap px-4 py-3">
+                                <p className="font-mono font-extrabold text-[#141619]">
+                                  {formatJakartaDate(ev.event_date)}
+                                </p>
+                                <p className="font-mono text-[10px] font-semibold text-zinc-500">
+                                  {ev.event_time_wib}
+                                </p>
+                              </td>
+                              <td className="px-4 py-3">
+                                <span
+                                  className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeCls}`}
+                                >
+                                  {ev.source_label}
+                                </span>
+                                <p className="mt-1 text-[11px] font-semibold text-zinc-600">
+                                  {ev.location}
+                                </p>
+                              </td>
+                              <td className="px-4 py-3">
+                                <p className="font-bold text-[#141619]">{ev.item_name}</p>
+                                <p className="font-mono text-[10px] text-[#A6740A]">{ev.ref_no}</p>
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 text-right font-mono font-extrabold text-rose-700 tabular-nums">
+                                -{ev.qty_lost.toLocaleString('id-ID')} {ev.unit}
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono tabular-nums">
+                                <p className="font-bold text-[#141619]">
+                                  {formatIdr(ev.hpp_unit_on_date_idr)}
+                                  <span className="text-[10px] font-normal text-zinc-400">/{ev.unit}</span>
+                                </p>
+                                <p className="text-[10px] text-zinc-400">{ev.hpp_basis}</p>
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 text-right font-mono text-sm font-extrabold text-rose-700 tabular-nums">
+                                {formatIdr(ev.loss_value_idr)}
+                              </td>
+                              <td className="max-w-xs px-4 py-3">
+                                <p className="text-zinc-700">{ev.reason || '-'}</p>
+                                <p className="mt-0.5 text-[10px] font-semibold text-zinc-400">
+                                  PIC: {ev.pic_name}
+                                </p>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <PaginationBar
+                    page={lossPage}
+                    totalPages={lossTotalPages}
+                    total={filteredLossEvents.length}
+                    pageSize={LOSS_PAGE_SIZE}
+                    onPageChange={setLossPage}
+                  />
+                </>
+              )}
+            </div>
+          )}
+
+          {/* PLAN PRODUKSI BERDASARKAN PO & ANTREAN PO SIAP DIKIRIM (Fokus Operasional Admin/Pusat) */}
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+            {/* Production Plan by PO */}
+            <div className="overflow-hidden rounded-2xl border border-[#E8E2D6] bg-white xl:col-span-7">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFEAE0] px-5 py-4">
+                <div className="flex items-center gap-2">
+                  <div className="rounded-lg bg-blue-50 p-1.5 text-blue-700">
+                    <Target className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-bold text-stone-900">
+                      Plan Produksi Berdasarkan PO &amp; % Pencapaian
+                    </h2>
+                    <p className="text-[11px] text-stone-500">
+                      Target produksi aktif dari seluruh PO cabang yang belum selesai dikirim.
+                    </p>
+                  </div>
+                </div>
+                <Link
+                  to="/production"
+                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700"
+                >
+                  Input Produksi →
+                </Link>
+              </div>
+              {(data.production_plan ?? []).length === 0 ? (
+                <div className="flex items-center gap-2 px-5 py-8 text-xs text-emerald-700">
+                  <PackageCheck className="h-4 w-4" /> Semua kebutuhan PO cabang saat ini sudah terpenuhi 100%.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[#EFEAE0] bg-[#FAF8F4] text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                      <tr>
+                        <th className="px-4 py-2.5">SKU &amp; Produk</th>
+                        <th className="px-3 py-2.5 text-right">Jml PO</th>
+                        <th className="px-3 py-2.5 text-right">Target PO</th>
+                        <th className="px-3 py-2.5 text-right">Tercapai</th>
+                        <th className="px-3 py-2.5 text-right">Sisa Prod</th>
+                        <th className="px-4 py-2.5 w-36">% Tercapai</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F3EFE6]">
+                      {(data.production_plan ?? []).map((plan) => (
+                        <tr key={plan.product_id} className="hover:bg-blue-50/20">
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-2">
+                              {plan.image_url ? (
+                                <img
+                                  src={plan.image_url}
+                                  alt={plan.product_name}
+                                  className="h-7 w-7 rounded-lg border border-slate-200 object-cover"
+                                />
+                              ) : null}
+                              <div className="min-w-0">
+                                <p className="truncate font-bold text-stone-900">{plan.product_name}</p>
+                                <p className="font-mono text-[10px] text-stone-400">
+                                  {plan.sku ?? '-'} · Satuan: {plan.base_unit}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-stone-600">
+                            {plan.po_count}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-stone-900">
+                            {plan.ordered_qty}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-emerald-700">
+                            {plan.achieved_qty}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-extrabold text-amber-700">
+                            {plan.remaining_qty}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <ProgressBar
+                                value={plan.achievement_pct}
+                                max={100}
+                                colorClass={
+                                  plan.achievement_pct >= 100
+                                    ? 'bg-emerald-500'
+                                    : plan.achievement_pct >= 60
+                                      ? 'bg-blue-500'
+                                      : 'bg-amber-500'
+                                }
+                              />
+                              <span className="w-10 text-right font-mono text-[11px] font-bold text-stone-800">
+                                {plan.achievement_pct}%
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Ready to Ship / Partial PO Queue */}
+            <div className="overflow-hidden rounded-2xl border border-[#E8E2D6] bg-white xl:col-span-5">
+              <div className="flex items-center justify-between border-b border-[#EFEAE0] px-5 py-4">
+                <div className="flex items-center gap-2">
+                  <div className="rounded-lg bg-emerald-50 p-1.5 text-emerald-700">
+                    <Truck className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-bold text-stone-900">
+                      Antrean PO Siap Dikirim ({(data.ready_to_ship_orders ?? []).length})
+                    </h2>
+                    <p className="text-[11px] text-stone-500">
+                      PO dengan stok sudah teralokasi &amp; menunggu Surat Jalan.
+                    </p>
+                  </div>
+                </div>
+                <Link to="/shipments" className="text-xs font-semibold text-blue-700 hover:underline">
+                  Buat SJ →
+                </Link>
+              </div>
+              {(data.ready_to_ship_orders ?? []).length === 0 ? (
+                <div className="px-5 py-8 text-center text-xs text-stone-500">
+                  Tidak ada antrean PO yang menunggu pengiriman saat ini.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#F3EFE6]">
+                  {(data.ready_to_ship_orders ?? []).slice(0, 6).map((po) => (
+                    <div key={po.id} className="flex items-center justify-between gap-3 px-5 py-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-extrabold text-stone-900">
+                            {po.order_no}
+                          </span>
+                          <OrderStatusBadge status={po.status} />
+                        </div>
+                        <p className="mt-0.5 truncate text-[11px] text-stone-500">
+                          <span className="font-mono font-bold text-stone-700">{po.outlet_code}</span> ·{' '}
+                          {po.outlet_name}
+                          {po.requested_delivery_date
+                            ? ` · Target ${formatJakartaDate(po.requested_delivery_date)}`
+                            : ''}
+                        </p>
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <p className="font-mono text-sm font-extrabold text-emerald-700 tabular-nums">
+                          {po.total_remaining_ship}{' '}
+                          <span className="text-[10px] font-normal text-stone-400">siap</span>
+                        </p>
+                        <p className="font-mono text-[10px] text-stone-400">
+                          {po.total_shipped_qty}/{po.total_ordered_qty} terkirim
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* CHART ROW 1: Daily Operational Trend Chart (PO vs Produksi vs Reject with Bar Numbers) */}
           <div className="rounded-2xl border border-[#E8E2D6] bg-white p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <div className="rounded-lg bg-amber-50 p-1.5 text-amber-700">
+                <div className="rounded-lg bg-blue-50 p-1.5 text-blue-700">
                   <TrendingUp className="h-4 w-4" />
                 </div>
                 <div>
                   <h2 className="text-sm font-bold text-stone-900">
-                    Grafik Tren Operasional Harian (PO vs Produksi vs Pengiriman)
+                    Grafik Tren Operasional Harian (PO vs Produksi vs Reject)
                   </h2>
                   <p className="text-[11px] text-stone-500">
-                    Arahkan kursor ke batang tanggal untuk melihat rincian angka, atau klik label legenda untuk menyaring grafik.
+                    Angka unit tampil langsung di atas setiap batang agar pemenuhan PO &amp; tingkat reject mudah dibaca.
                   </p>
                 </div>
+              </div>
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-800">
+                Analisa Reject Periode: <span className="font-mono">{data.reject_rate_pct}%</span> ({data.period_reject_qty} unit)
               </div>
             </div>
             <DailyTrendChart data={data.daily_trend ?? []} />
@@ -861,7 +1365,7 @@ export function DashboardPage() {
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="h-4 w-4 text-amber-600" />
                   <h2 className="text-sm font-bold text-stone-900">
-                    Peringatan Stok Menipis & Habis ({lowStockList.length})
+                    Peringatan Barang Di Bawah Batas Aman ({lowStockList.length})
                   </h2>
                 </div>
                 <Link to="/inventory" className="text-xs font-semibold text-amber-700 hover:underline">
@@ -870,7 +1374,7 @@ export function DashboardPage() {
               </div>
               {lowStockList.length === 0 ? (
                 <div className="flex items-center gap-2 px-5 py-10 text-sm text-emerald-700">
-                  <PackageCheck className="h-5 w-5" /> Semua produk aktif berada di atas stok minimum.
+                  <PackageCheck className="h-5 w-5" /> Semua produk aktif berada di atas batas aman stok.
                 </div>
               ) : (
                 <>
@@ -882,7 +1386,7 @@ export function DashboardPage() {
                             {item.product_name}
                           </p>
                           <p className="text-xs text-stone-500">
-                            Min: <span className="font-mono">{item.minimum_stock}</span> {item.base_unit} ·
+                            Batas Aman: <span className="font-mono font-semibold text-stone-700">{item.minimum_stock}</span> {item.base_unit} ·
                             Bebas: <span className="font-mono">{item.free_stock}</span>
                           </p>
                         </div>

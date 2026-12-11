@@ -154,6 +154,22 @@ export function computeStockStatus(onHand: number, minimumStock: number): StockH
   return 'AMAN';
 }
 
+export function computeRawMaterialStatus(
+  stock: number,
+  minimumStock: number
+): 'AMAN' | 'MENIPIS' | 'HABIS' | 'MINUS' {
+  if (stock < 0) return 'MINUS';
+  if (stock === 0) return 'HABIS';
+  if (stock <= minimumStock) return 'MENIPIS';
+  return 'AMAN';
+}
+
+export function formatIdr(amount: number): string {
+  const rounded = Math.round(amount || 0);
+  const absFormatted = Math.abs(rounded).toLocaleString('id-ID');
+  return rounded < 0 ? `-Rp ${absFormatted}` : `Rp ${absFormatted}`;
+}
+
 /**
  * Neutralizes CSV formula injection (Excel / Google Sheets / LibreOffice)
  * Prefixes values starting with =, +, -, @, \t, or \r with a single apostrophe (').

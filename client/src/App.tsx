@@ -1,34 +1,42 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { canAccessMenuRoute } from '@shared/types.ts';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { RealtimeProvider } from './context/RealtimeContext.tsx';
 import { ToastProvider } from './components/UiPrimitives.tsx';
+import { DaySheetLoader } from './components/DaySheetLoader.tsx';
 import { Layout } from './components/Layout.tsx';
 import { LoginPage } from './pages/LoginPage.tsx';
-import { DashboardPage } from './pages/DashboardPage.tsx';
-import { OrdersPage } from './pages/OrdersPage.tsx';
-import { ProductionPage } from './pages/ProductionPage.tsx';
-import { InventoryPage } from './pages/InventoryPage.tsx';
-import { ShipmentsPage } from './pages/ShipmentsPage.tsx';
-import { OutletsPage } from './pages/OutletsPage.tsx';
-import { ProductsPage } from './pages/ProductsPage.tsx';
-import { ReportsPage } from './pages/ReportsPage.tsx';
-import { SettingsPage } from './pages/SettingsPage.tsx';
-import { ChatPage } from './pages/ChatPage.tsx';
-import { ProfilePage } from './pages/ProfilePage.tsx';
-import { OutletPortalPage } from './pages/OutletPortalPage.tsx';
-import { BranchMonitorPage } from './pages/BranchMonitorPage.tsx';
+
+// Code-split route chunks for fast initial load & lightweight memory footprint
+const DashboardPage = lazy(() => import('./pages/DashboardPage.tsx').then((m) => ({ default: m.DashboardPage })));
+const OrdersPage = lazy(() => import('./pages/OrdersPage.tsx').then((m) => ({ default: m.OrdersPage })));
+const ProductionPage = lazy(() => import('./pages/ProductionPage.tsx').then((m) => ({ default: m.ProductionPage })));
+const InventoryPage = lazy(() => import('./pages/InventoryPage.tsx').then((m) => ({ default: m.InventoryPage })));
+const ShipmentsPage = lazy(() => import('./pages/ShipmentsPage.tsx').then((m) => ({ default: m.ShipmentsPage })));
+const OutletsPage = lazy(() => import('./pages/OutletsPage.tsx').then((m) => ({ default: m.OutletsPage })));
+const ProductsPage = lazy(() => import('./pages/ProductsPage.tsx').then((m) => ({ default: m.ProductsPage })));
+const ReportsPage = lazy(() => import('./pages/ReportsPage.tsx').then((m) => ({ default: m.ReportsPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage.tsx').then((m) => ({ default: m.SettingsPage })));
+const ChatPage = lazy(() => import('./pages/ChatPage.tsx').then((m) => ({ default: m.ChatPage })));
+const ProfilePage = lazy(() => import('./pages/ProfilePage.tsx').then((m) => ({ default: m.ProfilePage })));
+const OutletPortalPage = lazy(() => import('./pages/OutletPortalPage.tsx').then((m) => ({ default: m.OutletPortalPage })));
+const BranchMonitorPage = lazy(() => import('./pages/BranchMonitorPage.tsx').then((m) => ({ default: m.BranchMonitorPage })));
+const RawMaterialsPage = lazy(() => import('./pages/RawMaterialsPage.tsx').then((m) => ({ default: m.RawMaterialsPage })));
+
+function PageLoader() {
+  return (
+    <div className="flex min-h-[260px] items-center justify-center text-xs font-semibold text-zinc-400">
+      Memuat modul CheeseOps...
+    </div>
+  );
+}
 
 function AuthenticatedRoutes() {
-  const { user, loading, can } = useAuth();
+  const { user, loading, postLoginLoading, finishPostLoginLoading, can } = useAuth();
 
   if (loading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F1F5F9] text-sm font-semibold text-slate-500">
-        Memverifikasi sesi CheeseOps...
-      </div>
-    );
+    return <DaySheetLoader indeterminate />;
   }
 
   if (!user) {
@@ -43,6 +51,13 @@ function AuthenticatedRoutes() {
 
   return (
     <RealtimeProvider>
+      {postLoginLoading && (
+        <DaySheetLoader
+          userName={user.full_name}
+          onComplete={finishPostLoginLoading}
+        />
+      )}
+      <Suspense fallback={<PageLoader />}>
       <Routes>
         <Route element={<Layout />}>
           <Route
@@ -90,6 +105,16 @@ function AuthenticatedRoutes() {
             }
           />
           <Route
+            path="/outlet-portal/opname"
+            element={
+              can('outlet:portal') && canAccessMenuRoute(user.roles, '/outlet-portal/opname') ? (
+                <OutletPortalPage section="opname" />
+              ) : (
+                <Navigate to={homeRoute} replace />
+              )
+            }
+          />
+          <Route
             path="/branch-monitor"
             element={
               can('branches:monitor') && canAccessMenuRoute(user.roles, '/branch-monitor') ? (
@@ -101,6 +126,7 @@ function AuthenticatedRoutes() {
           />
           <Route path="/orders" element={guard('/orders', <OrdersPage />)} />
           <Route path="/production" element={guard('/production', <ProductionPage />)} />
+          <Route path="/raw-materials" element={guard('/raw-materials', <RawMaterialsPage />)} />
           <Route path="/inventory" element={guard('/inventory', <InventoryPage />)} />
           <Route path="/shipments" element={guard('/shipments', <ShipmentsPage />)} />
           <Route path="/outlets" element={guard('/outlets', <OutletsPage />)} />
@@ -122,6 +148,7 @@ function AuthenticatedRoutes() {
           <Route path="*" element={<Navigate to={homeRoute} replace />} />
         </Route>
       </Routes>
+      </Suspense>
     </RealtimeProvider>
   );
 }

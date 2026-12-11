@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Lock, Pencil, Plus, Search } from 'lucide-react';
+import { Lock, Pencil, Plus } from 'lucide-react';
 import type { Outlet, PaginatedResponse } from '@shared/types.ts';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -9,11 +9,13 @@ import {
   EmptyState,
   Modal,
   PaginationBar,
+  SearchInput,
+  SingleSelect,
   useToast,
 } from '../components/UiPrimitives.tsx';
 
 export function OutletsPage() {
-  const { can } = useAuth();
+  const { can, settings } = useAuth();
   const { pushToast } = useToast();
 
   const [outlets, setOutlets] = useState<PaginatedResponse<Outlet> | null>(null);
@@ -140,7 +142,7 @@ export function OutletsPage() {
           <button
             type="button"
             onClick={openCreate}
-            className="inline-flex items-center gap-2 rounded-xl bg-stone-900 px-4 py-2.5 text-sm font-bold text-amber-50 hover:bg-stone-800"
+            className="inline-flex items-center gap-2 rounded-lg bg-[#C9921A] px-4 py-2.5 text-sm font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014]"
           >
             <Plus className="h-4 w-4" /> Tambah Outlet
           </button>
@@ -155,19 +157,16 @@ export function OutletsPage() {
       )}
 
       <div className="rounded-2xl border border-[#E8E2D6] bg-white p-4">
-        <div className="relative max-w-md">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-stone-400" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Cari kode, nama outlet, atau area..."
-            className="w-full rounded-xl border border-[#E2DACB] bg-[#FAF8F4] py-2 pl-9 pr-3 text-sm outline-none focus:border-amber-500 focus:bg-white"
-          />
-        </div>
+        <SearchInput
+          value={search}
+          onChange={(v) => {
+            setSearch(v);
+            setPage(1);
+          }}
+          placeholder="Cari kode, nama outlet, atau area..."
+          resultCount={outlets?.total}
+          className="max-w-md"
+        />
       </div>
 
       <div className="overflow-hidden rounded-2xl border border-[#E8E2D6] bg-white">
@@ -193,14 +192,14 @@ export function OutletsPage() {
                     <tr key={o.id} className="hover:bg-amber-50/20">
                       <td className="px-4 py-3.5 font-mono font-bold text-amber-800">{o.code}</td>
                       <td className="px-4 py-3.5 font-semibold text-stone-900">{o.name}</td>
-                      <td className="px-4 py-3.5 text-xs text-stone-600">{o.area || '—'}</td>
+                      <td className="px-4 py-3.5 text-xs text-stone-600">{o.area || '-'}</td>
                       <td className="px-4 py-3.5 text-xs text-stone-600">
                         {can('outlets:read_contact') ? (
                           <>
                             <div className="font-medium text-stone-800">
-                              {o.contact_name || '—'} {o.phone ? `· ${o.phone}` : ''}
+                              {o.contact_name || '-'} {o.phone ? `· ${o.phone}` : ''}
                             </div>
-                            <div className="text-[11px] text-stone-500">{o.address || '—'}</div>
+                            <div className="text-[11px] text-stone-500">{o.address || '-'}</div>
                           </>
                         ) : (
                           <span className="italic text-stone-400">Terbatas (role)</span>
@@ -211,11 +210,10 @@ export function OutletsPage() {
                       </td>
                       <td className="px-4 py-3.5">
                         <span
-                          className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-bold ${
-                            o.is_active
-                              ? 'bg-emerald-50 text-emerald-800'
-                              : 'bg-stone-100 text-stone-500'
-                          }`}
+                          className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-bold ${o.is_active
+                            ? 'bg-emerald-50 text-emerald-800'
+                            : 'bg-stone-100 text-stone-500'
+                            }`}
                         >
                           {o.is_active ? 'Aktif' : 'Nonaktif'}
                         </span>
@@ -297,12 +295,16 @@ export function OutletsPage() {
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-stone-700">Area / Wilayah</label>
-              <input
-                type="text"
+              <label className="mb-1 block text-xs font-bold text-stone-700">Area / Wilayah</label>
+              <SingleSelect
+                ariaLabel="Pilih area cabang"
                 value={area}
-                onChange={(e) => setArea(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-[#DDD4C4] px-3 py-2 text-sm"
+                onChange={setArea}
+                placeholder="Pilih area wilayah..."
+                className="w-full"
+                options={Array.from(
+                  new Set([...(settings?.outlet_areas ?? []), area].filter(Boolean))
+                ).map((a) => ({ value: a, label: a, dotColor: 'gold' as const }))}
               />
             </div>
             <div className="flex items-end">

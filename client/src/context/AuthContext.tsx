@@ -2,12 +2,26 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import type { AppSettings, PermissionAction, UserProfile } from '@shared/types.ts';
 import { hasPermission } from '@shared/types.ts';
 import { apiRequest, getStoredToken, setStoredToken } from '../lib/api.ts';
+import { isSupabaseConfigured, signInWithSupabase, signOutSupabase } from '../lib/supabase.ts';
+
+interface RegisterPayload {
+  full_name: string;
+  username?: string;
+  email: string;
+  password: string;
+  role: 'supervisor' | 'admin' | 'outlet';
+  outlet_id?: string | null;
+  phone?: string;
+}
 
 interface AuthContextValue {
   user: UserProfile | null;
   settings: AppSettings | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  postLoginLoading: boolean;
+  finishPostLoginLoading: () => void;
+  login: (identifier: string, password: string) => Promise<void>;
+  register: (payload: RegisterPayload) => Promise<{ status: string; message: string }>;
   logout: () => Promise<void>;
   refreshMe: () => Promise<void>;
   can: (action: PermissionAction) => boolean;
@@ -19,6 +33,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loading, setLoading] = useState(true);
+  const [postLoginLoading, setPostLoginLoading] = useState(false);
+
+  const finishPostLoginLoading = useCallback(() => {
+    setPostLoginLoading(false);
+  }, []);
 
   const refreshMe = useCallback(async () => {
     const token = getStoredToken();
@@ -34,6 +53,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSettings(res.settings);
     } catch {
       setStoredToken(null);
+      setPostLoginLoading(false);
       setUser(null);
       setSettings(null);
     } finally {
@@ -45,24 +65,56 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void refreshMe();
   }, [refreshMe]);
 
-  const login = useCallback(async (email: string, password: string) => {
+  const login = useCallback(async (identifier: string, password: string) => {
+    if (isSupabaseConfigured()) {
+      try {
+        const sbSession = await signInWithSupabase(identifier, password);
+        const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/supabase-session', {
+          method: 'POST',
+          body: { access_token: sbSession.accessToken },
+        });
+        setStoredToken(res.token);
+        setPostLoginLoading(true);
+        setUser(res.user);
+        const me = await apiRequest<{ user: UserProfile; settings: AppSettings }>('/api/auth/me');
+        setSettings(me.settings);
+        return;
+      } catch {
+        // Fallback to backend session login (e.g., email confirmation pending or local dev account)
+      }
+    }
+
     const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/login', {
       method: 'POST',
-      body: { email, password },
+      body: { identifier, email: identifier, password },
     });
     setStoredToken(res.token);
+    setPostLoginLoading(true);
     setUser(res.user);
     const me = await apiRequest<{ user: UserProfile; settings: AppSettings }>('/api/auth/me');
     setSettings(me.settings);
   }, []);
 
+  const register = useCallback(async (payload: RegisterPayload) => {
+    const res = await apiRequest<{ status: string; message: string }>(
+      '/api/auth/register',
+      {
+        method: 'POST',
+        body: payload,
+      }
+    );
+    return { status: res.status, message: res.message };
+  }, []);
+
   const logout = useCallback(async () => {
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
+      await signOutSupabase();
     } catch {
       // ignore if token already expired
     } finally {
       setStoredToken(null);
+      setPostLoginLoading(false);
       setUser(null);
       setSettings(null);
     }
@@ -77,7 +129,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <AuthContext.Provider value={{ user, settings, loading, login, logout, refreshMe, can }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        settings,
+        loading,
+        postLoginLoading,
+        finishPostLoginLoading,
+        login,
+        register,
+        logout,
+        refreshMe,
+        can,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

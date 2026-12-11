@@ -72,7 +72,7 @@ interface OutletPortalOverview {
   };
 }
 
-type PortalSection = 'overview' | 'receive' | 'request' | 'stock';
+type PortalSection = 'overview' | 'receive' | 'request' | 'stock' | 'opname';
 
 type UsageMovementType =
   | 'opening_store'
@@ -289,11 +289,16 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
 
   const [loading, setLoading] = useState(true);
 
-  // Receive shipment modal
+  // Receive shipment modal (receiver name is automatic from branch identity!)
   const [receiveTarget, setReceiveTarget] = useState<Shipment | null>(null);
-  const [receiverName, setReceiverName] = useState('');
   const [receiveNotes, setReceiveNotes] = useState('');
   const [submittingReceive, setSubmittingReceive] = useState(false);
+
+  // Branch Stock Opname (SO) state
+  const [soDate, setSoDate] = useState(today);
+  const [soNotes, setSoNotes] = useState('');
+  const [soPhysicalMap, setSoPhysicalMap] = useState<Record<string, string>>({});
+  const [submittingSo, setSubmittingSo] = useState(false);
 
   // Track PO modal
   const [trackOrder, setTrackOrder] = useState<OrderWithProgress | null>(null);
@@ -424,9 +429,12 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
     stockMap.set(b.product_id, b);
   }
 
+  const autoReceiverName = overview?.outlet.name
+    ? `${overview.outlet.name} (${user?.full_name ?? 'PIC Cabang'})`
+    : user?.full_name ?? 'PIC Cabang';
+
   const openReceiveModal = (sh: Shipment) => {
     setReceiveTarget(sh);
-    setReceiverName(user?.full_name ?? '');
     setReceiveNotes('');
   };
 
@@ -438,14 +446,14 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
       await apiRequest(`/api/outlet/shipments/${receiveTarget.id}/receive`, {
         method: 'POST',
         body: {
-          received_by_name: receiverName.trim(),
+          received_by_name: autoReceiverName,
           notes: receiveNotes.trim() || null,
         },
       });
       pushToast({
         type: 'success',
         title: `Barang ${receiveTarget.shipment_no} diterima`,
-        description: 'Stok toko bertambah otomatis & status pelacakan PO diperbarui.',
+        description: `Penerima otomatis: ${autoReceiverName}. Stok toko bertambah & status PO terupdate.`,
       });
       setReceiveTarget(null);
       await Promise.all([loadAll(), loadReferenceData()]);
@@ -457,6 +465,58 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
       });
     } finally {
       setSubmittingReceive(false);
+    }
+  };
+
+  const handleSubmitStockOpname = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (allBalances.length === 0 || submittingSo) return;
+    const payloadItems = allBalances.map((b) => ({
+      product_id: b.product_id,
+      physical_qty:
+        soPhysicalMap[b.product_id] !== undefined && soPhysicalMap[b.product_id] !== ''
+          ? Number(soPhysicalMap[b.product_id])
+          : b.on_hand,
+    }));
+    const changedCount = payloadItems.filter((it) => {
+      const sys = stockMap.get(it.product_id)?.on_hand ?? 0;
+      return it.physical_qty !== sys;
+    }).length;
+    if (changedCount === 0) {
+      pushToast({
+        type: 'info',
+        title: 'Semua stok fisik sudah sesuai dengan stok sistem',
+        description: 'Tidak ada selisih yang perlu disesuaikan.',
+      });
+      return;
+    }
+    setSubmittingSo(true);
+    try {
+      const res = await apiRequest<{ so_ref: string; adjusted_count: number }>('/api/outlet/stock-opname', {
+        method: 'POST',
+        idempotencyKey: generateIdempotencyKey('outlet-so'),
+        body: {
+          business_date: soDate,
+          notes: soNotes.trim() || null,
+          items: payloadItems,
+        },
+      });
+      pushToast({
+        type: 'success',
+        title: `Stock Opname ${res.so_ref} berhasil disimpan`,
+        description: `${res.adjusted_count} produk disesuaikan dan langsung terlihat di Master & Supervisor.`,
+      });
+      setSoPhysicalMap({});
+      setSoNotes('');
+      await Promise.all([loadAll(), loadReferenceData()]);
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Gagal menyimpan Stock Opname',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan',
+      });
+    } finally {
+      setSubmittingSo(false);
     }
   };
 
@@ -579,17 +639,17 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
   return (
     <div className="space-y-5">
       {/* Branch Hero Banner */}
-      <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-[#0B1220] via-[#111C33] to-[#172544] p-5 text-white shadow-lg">
+      <div className="relative overflow-hidden rounded-2xl border border-[#2A211A] bg-[#1A1613] p-5 text-[#FAF7F2]">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-500/20 px-2.5 py-1 font-mono text-xs font-extrabold text-blue-300 ring-1 ring-blue-400/35">
-                <Store className="h-3.5 w-3.5" />
+              <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#E8B229]/15 px-2.5 py-1 font-mono text-xs font-extrabold text-[#F4C954] ring-1 ring-[#E8B229]/35">
+                <Store className="h-3.5 w-3.5 text-[#E8B229]" />
                 CABANG {overview?.outlet.code ?? user?.outlet_code ?? '...'}
               </span>
               {overview?.outlet.area && (
-                <span className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-xs font-semibold text-slate-200">
-                  <MapPin className="h-3 w-3 text-emerald-400" />
+                <span className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-xs font-semibold text-zinc-200">
+                  <MapPin className="h-3 w-3 text-[#F4C954]" />
                   {overview.outlet.area}
                 </span>
               )}
@@ -597,7 +657,7 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
             <h1 className="text-xl font-extrabold tracking-tight text-white sm:text-2xl">
               {overview?.outlet.name ?? user?.outlet_name ?? 'Portal Cabang / Toko Daerah'}
             </h1>
-            <p className="max-w-2xl text-xs text-slate-300">
+            <p className="max-w-2xl text-xs text-zinc-300">
               Kelola penerimaan barang dari Gudang Besar, buat permintaan stok (PO), serta catat penjualan harian
               maupun pengurangan stok di luar penjualan secara realtime.
             </p>
@@ -607,14 +667,14 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
             <button
               type="button"
               onClick={() => openUsageModal('opening_store')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-600 bg-slate-800 px-3.5 py-2.5 text-xs font-bold text-slate-100 transition hover:bg-slate-700"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3.5 py-2.5 text-xs font-bold text-zinc-100 transition hover:bg-white/15"
             >
-              <ArrowUpCircle className="h-4 w-4" /> Tambah Stok Awal
+              <ArrowUpCircle className="h-4 w-4 text-[#F4C954]" /> Tambah Stok Awal
             </button>
             <button
               type="button"
               onClick={openPoModal}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-blue-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-3.5 py-2.5 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014]"
             >
               <Plus className="h-4 w-4" /> Minta Barang (PO)
             </button>
@@ -638,23 +698,23 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
         {/* Date Filter Bar inside Hero */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-slate-400">Periode Ringkasan:</span>
+            <span className="text-zinc-400">Periode Ringkasan:</span>
             <input
               type="date"
               value={dateFrom}
               onChange={(e) => setDateFrom(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-xs font-semibold text-white outline-none focus:border-blue-400"
+              className="rounded-lg border border-white/15 bg-black/40 px-2.5 py-1 text-xs font-semibold text-white outline-none focus:border-[#E8B229]"
             />
-            <span className="text-slate-400">s/d</span>
+            <span className="text-zinc-400">s/d</span>
             <input
               type="date"
               value={dateTo}
               onChange={(e) => setDateTo(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-xs font-semibold text-white outline-none focus:border-blue-400"
+              className="rounded-lg border border-white/15 bg-black/40 px-2.5 py-1 text-xs font-semibold text-white outline-none focus:border-[#E8B229]"
             />
           </div>
           {overview?.outlet.address && (
-            <span className="text-[11px] text-slate-400">{overview.outlet.address}</span>
+            <span className="text-[11px] text-zinc-400">{overview.outlet.address}</span>
           )}
         </div>
       </div>
@@ -1045,7 +1105,7 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
             <button
               type="button"
               onClick={openPoModal}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-blue-700"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-4 py-2 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014]"
             >
               <Plus className="h-4 w-4" /> Buat Permintaan Barang Baru
             </button>
@@ -1428,12 +1488,149 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
       )}
 
       {/* ================================================================= */}
+      {/* TAB 4: STOCK OPNAME (SO) CABANG                                   */}
+      {/* ================================================================= */}
+      {!loading && section === 'opname' && (
+        <form
+          onSubmit={handleSubmitStockOpname}
+          className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-900">
+                Stock Opname (SO) Gudang Cabang: {overview?.outlet.code}
+              </h2>
+              <p className="text-xs text-slate-500">
+                Masukkan jumlah stok fisik aktual di etalase/chiller. Selisih kurang otomatis tercatat sebagai{' '}
+                <strong>Kehilangan / Selisih Opname</strong> dan langsung terpantau oleh Master &amp; Supervisor.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="date"
+                required
+                value={soDate}
+                onChange={(e) => setSoDate(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs font-semibold text-slate-800"
+              />
+              <button
+                type="submit"
+                disabled={submittingSo}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-slate-800 disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                {submittingSo ? 'Menyimpan SO...' : 'Simpan Hasil Stock Opname'}
+              </button>
+            </div>
+          </div>
+
+          <div className="border-b border-slate-100 bg-slate-50/70 px-5 py-3">
+            <label className="block text-[11px] font-bold text-slate-700">
+              Catatan Stock Opname (Opsional: mis. penyebab selisih atau kondisi chiller)
+            </label>
+            <input
+              type="text"
+              value={soNotes}
+              onChange={(e) => setSoNotes(e.target.value)}
+              placeholder="Contoh: Opname tutup toko shift malam, ditemukan 2 pcs kemasan rusak"
+              className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-100 text-left text-xs">
+              <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">SKU &amp; Nama Barang</th>
+                  <th className="px-4 py-3 text-right">Stok Sistem</th>
+                  <th className="px-4 py-3 text-right">Stok Fisik Aktual (SO)</th>
+                  <th className="px-4 py-3 text-right">Selisih</th>
+                  <th className="px-4 py-3">Keterangan Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {allBalances.map((b) => {
+                  const raw = soPhysicalMap[b.product_id];
+                  const physical = raw !== undefined && raw !== '' ? Number(raw) : b.on_hand;
+                  const diff = Math.round((physical - b.on_hand) * 1000) / 1000;
+                  return (
+                    <tr key={b.product_id} className={diff !== 0 ? 'bg-amber-50/30' : 'hover:bg-slate-50/60'}>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2.5">
+                          {b.image_url && (
+                            <img
+                              src={b.image_url}
+                              alt={b.product_name}
+                              className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 object-cover"
+                            />
+                          )}
+                          <div>
+                            <p className="font-bold text-slate-900">{b.product_name}</p>
+                            <p className="font-mono text-[10px] text-slate-400">
+                              {b.sku ?? '-'} · {b.base_unit}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-sm font-bold text-slate-700 tabular-nums">
+                        {b.on_hand}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={raw !== undefined ? raw : String(b.on_hand)}
+                          onChange={(e) =>
+                            setSoPhysicalMap((prev) => ({ ...prev, [b.product_id]: e.target.value }))
+                          }
+                          className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right font-mono text-sm font-extrabold text-slate-900 outline-none focus:border-blue-600"
+                        />
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-sm font-extrabold tabular-nums">
+                        <span
+                          className={
+                            diff > 0
+                              ? 'text-emerald-700'
+                              : diff < 0
+                                ? 'text-rose-700'
+                                : 'text-slate-400'
+                          }
+                        >
+                          {diff > 0 ? `+${diff}` : diff}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        {diff === 0 ? (
+                          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-bold text-slate-600">
+                            Sesuai
+                          </span>
+                        ) : diff > 0 ? (
+                          <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                            Surplus (+Koreksi Masuk)
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-rose-50 px-2.5 py-0.5 text-[10px] font-bold text-rose-700">
+                            Kurang / Hilang Opname
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </form>
+      )}
+
+      {/* ================================================================= */}
       {/* MODAL 1: KONFIRMASI TERIMA BARANG DARI PUSAT                      */}
       {/* ================================================================= */}
       <Modal
         open={Boolean(receiveTarget)}
         onClose={() => setReceiveTarget(null)}
-        title={`Konfirmasi Terima Barang — ${receiveTarget?.shipment_no ?? ''}`}
+        title={`Konfirmasi Terima Barang: ${receiveTarget?.shipment_no ?? ''}`}
         subtitle="Pastikan jumlah fisik barang sesuai sebelum mengonfirmasi penerimaan ke stok toko."
       >
         {receiveTarget && (
@@ -1454,17 +1651,14 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
 
             <div>
               <label className="mb-1 block text-xs font-bold text-slate-700">
-                Nama Penerima di Toko <span className="text-rose-500">*</span>
+                Penerima Otomatis (Berdasarkan Akun Cabang)
               </label>
-              <input
-                type="text"
-                required
-                minLength={2}
-                value={receiverName}
-                onChange={(e) => setReceiverName(e.target.value)}
-                placeholder="Nama staff toko yang menerima"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-500"
-              />
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-bold text-slate-900">
+                {autoReceiverName}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-500">
+                Nama penerima dicatat otomatis dari identitas cabang yang sedang login.
+              </p>
             </div>
 
             <div>
@@ -1508,7 +1702,7 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
         open={poModalOpen}
         onClose={() => setPoModalOpen(false)}
         title="Buat Permintaan Barang ke Gudang Besar (PO)"
-        subtitle={`Cabang ${overview?.outlet.code ?? ''} — ${overview?.outlet.name ?? ''}`}
+        subtitle={`Cabang ${overview?.outlet.code ?? ''} (${overview?.outlet.name ?? ''})`}
         maxWidth="max-w-3xl"
       >
         <form onSubmit={handleSubmitPo} className="space-y-4">
@@ -1648,7 +1842,7 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
             <button
               type="submit"
               disabled={submittingPo}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-4 py-2 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014] disabled:opacity-50"
             >
               <ClipboardList className="h-4 w-4" />
               {submittingPo ? 'Mengirim...' : 'Kirim Permintaan ke Pusat'}
@@ -1875,7 +2069,7 @@ export function OutletPortalPage({ section = 'overview' }: { section?: PortalSec
       <Modal
         open={Boolean(trackOrder)}
         onClose={() => setTrackOrder(null)}
-        title={`Lacak Permintaan — ${trackOrder?.order_no ?? ''}`}
+        title={`Lacak Permintaan: ${trackOrder?.order_no ?? ''}`}
         subtitle={
           trackOrder
             ? `Status saat ini: ${trackOrder.status} · Total ${trackOrder.total_ordered_qty} unit`

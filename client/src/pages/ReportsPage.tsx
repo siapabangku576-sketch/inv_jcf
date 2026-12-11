@@ -5,11 +5,12 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  FileText,
   History,
   Printer,
-  Search,
   ShieldCheck,
   Square,
+  X,
 } from 'lucide-react';
 import {
   DATABASE_EXPORT_CATALOG,
@@ -28,8 +29,8 @@ import { formatJakartaDate, formatJakartaDateTime, getJakartaDateParts } from '@
 import {
   apiRequest,
   ApiError,
-  downloadCsvReport,
   downloadDatabaseReportBundle,
+  downloadTabReport,
   type ExportableReportType,
 } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -38,16 +39,31 @@ import {
   AuthorBadge,
   EmptyState,
   Modal,
+  MultiSelect,
   OrderStatusBadge,
   PaginationBar,
   ProgressBar,
+  SearchInput,
   ShipmentStatusBadge,
+  SingleSelect,
   StockStatusBadge,
   UserAvatar,
   useToast,
 } from '../components/UiPrimitives.tsx';
 
+const TAB_TO_DATASETS: Record<ExportableReportType, DatabaseExportDataset[]> = {
+  master_executive: ['orders', 'outlets'],
+  master_branches: ['branch_summary', 'branch_movements'],
+  master_users: ['users'],
+  master_feed: ['audit_logs'],
+  orders: ['orders'],
+  production: ['production'],
+  inventory: ['inventory_balances', 'inventory_movements'],
+  shipments: ['shipments'],
+};
+
 type ReportTab = ExportableReportType;
+type PaperSizeOption = 'A4_PORTRAIT' | 'A4_LANDSCAPE' | 'F4_LANDSCAPE' | 'LETTER_LANDSCAPE';
 
 interface ReportPayload {
   type: ReportTab;
@@ -57,6 +73,34 @@ interface ReportPayload {
   rows: Array<Record<string, unknown>>;
 }
 
+interface PreviewBundleResponse {
+  meta: {
+    companyName: string;
+    reportTitle: string;
+    generatedAtWib: string;
+    dateFrom: string;
+    dateTo: string;
+    timeRangeLabel?: string;
+    picName: string;
+    picEmail: string;
+    picRoles: string;
+  };
+  sheets: Array<{
+    id: string;
+    sheetName: string;
+    title: string;
+    headers: string[];
+    rows: Array<Array<string | number | null | undefined>>;
+  }>;
+}
+
+const PAPER_CSS_MAP: Record<PaperSizeOption, { label: string; cssSize: string }> = {
+  A4_LANDSCAPE: { label: 'A4 Landscape (Melebar, Disarankan)', cssSize: 'A4 landscape' },
+  A4_PORTRAIT: { label: 'A4 Portrait (Tegak)', cssSize: 'A4 portrait' },
+  F4_LANDSCAPE: { label: 'F4 / Folio Landscape (330 x 215mm)', cssSize: '330mm 215mm' },
+  LETTER_LANDSCAPE: { label: 'Letter Landscape', cssSize: 'letter landscape' },
+};
+
 export function ReportsPage() {
   const { user, can, settings } = useAuth();
   const { pushToast } = useToast();
@@ -64,47 +108,74 @@ export function ReportsPage() {
   const canDatabaseExport = can('reports:database_export');
 
   const today = getJakartaDateParts().isoDate;
-  const [tab, setTab] = useState<ReportTab>(isMaster ? 'master_executive' : 'orders');
+  const [selectedTabs, setSelectedTabs] = useState<ReportTab[]>([
+    isMaster ? 'master_executive' : 'orders',
+  ]);
   const [dateFrom, setDateFrom] = useState(`${today.slice(0, 7)}-01`);
   const [dateTo, setDateTo] = useState(today);
+  const [timeFrom, setTimeFrom] = useState('');
+  const [timeTo, setTimeTo] = useState('');
   const [search, setSearch] = useState('');
   const [createdByFilter, setCreatedByFilter] = useState('');
   const [usersDir, setUsersDir] = useState<UserDirectoryItem[]>([]);
 
-  const [report, setReport] = useState<ReportPayload | null>(null);
+  const [reportsByTab, setReportsByTab] = useState<Partial<Record<ReportTab, ReportPayload>>>({});
   const [loading, setLoading] = useState(true);
-  const [exporting, setExporting] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<'pdf' | 'excel' | null>(null);
 
-  // Master & Supervisor Multi-Dataset Database Export Modal + Download History
+  // Master & Supervisor Multi-Dataset Database Export Modal + Paper Print Preview + Download History
   const [dbExportOpen, setDbExportOpen] = useState(false);
   const [selectedDatasets, setSelectedDatasets] = useState<DatabaseExportDataset[]>(
     DATABASE_EXPORT_CATALOG.map((c) => c.id)
   );
-  const [exportFormat, setExportFormat] = useState<'excel' | 'csv'>('excel');
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'excel'>('pdf');
+  const [paperSize, setPaperSize] = useState<PaperSizeOption>('A4_LANDSCAPE');
   const [exportTitle, setExportTitle] = useState('');
   const [exportingDb, setExportingDb] = useState(false);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [pdfPreviewData, setPdfPreviewData] = useState<PreviewBundleResponse | null>(null);
   const [downloadHistory, setDownloadHistory] = useState<ReportDownloadHistoryItem[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
 
-  // Pagination for every report table!
-  const [page, setPage] = useState(1);
+  // Independent pagination per selected report section
+  const [pageByTab, setPageByTab] = useState<Partial<Record<ReportTab, number>>>({});
   const [pageSize, setPageSize] = useState(10);
 
+  const resetAllPages = useCallback(() => {
+    setPageByTab({});
+  }, []);
+
   const load = useCallback(async () => {
+    if (selectedTabs.length === 0) {
+      setReportsByTab({});
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const qs = new URLSearchParams({
-        type: tab,
-        dateFrom,
-        dateTo,
-        ...(createdByFilter ? { createdBy: createdByFilter } : {}),
-      });
-      const res = await apiRequest<ReportPayload>(`/api/reports?${qs.toString()}`);
-      setReport(res);
+      const results = await Promise.all(
+        selectedTabs.map(async (t) => {
+          const qs = new URLSearchParams({
+            type: t,
+            dateFrom,
+            dateTo,
+            ...(t === 'production' && timeFrom ? { timeFrom } : {}),
+            ...(t === 'production' && timeTo ? { timeTo } : {}),
+            ...(t === 'master_feed' && createdByFilter ? { createdBy: createdByFilter } : {}),
+          });
+          const res = await apiRequest<ReportPayload>(`/api/reports?${qs.toString()}`);
+          return [t, res] as const;
+        })
+      );
+      const nextMap: Partial<Record<ReportTab, ReportPayload>> = {};
+      for (const [t, payload] of results) {
+        nextMap[t] = payload;
+      }
+      setReportsByTab(nextMap);
     } finally {
       setLoading(false);
     }
-  }, [tab, dateFrom, dateTo, createdByFilter]);
+  }, [selectedTabs, dateFrom, dateTo, timeFrom, timeTo, createdByFilter]);
 
   useEffect(() => {
     apiRequest<{ data: UserDirectoryItem[] }>('/api/users/directory')
@@ -135,24 +206,28 @@ export function ReportsPage() {
     );
   };
 
-  const handleDatabaseExport = async () => {
+  const handleDatabaseExport = async (overrideFormat?: 'pdf' | 'excel') => {
     if (selectedDatasets.length === 0) {
       pushToast({ type: 'error', title: 'Pilih minimal 1 tabel laporan untuk diunduh' });
       return;
     }
+    const fmt = overrideFormat ?? exportFormat;
     setExportingDb(true);
     try {
       await downloadDatabaseReportBundle({
         datasets: selectedDatasets,
         dateFrom,
         dateTo,
-        format: exportFormat,
+        timeFrom: timeFrom || undefined,
+        timeTo: timeTo || undefined,
+        format: fmt,
+        paperSize,
         reportTitle: exportTitle.trim() || undefined,
       });
       pushToast({
         type: 'success',
-        title: `Laporan Database (${selectedDatasets.length} tabel) berhasil diunduh`,
-        description: `PIC: ${user?.full_name} · Format ${exportFormat === 'excel' ? 'Excel Multi-Sheet (.xls)' : 'CSV Bundle'}`,
+        title: `Laporan Database (${selectedDatasets.length} sub-tabel) berhasil diunduh`,
+        description: `PIC: ${user?.full_name} · Format ${fmt === 'pdf' ? `PDF (${PAPER_CSS_MAP[paperSize].label.split(' (')[0]})` : 'Excel Multi-Sheet (.xls)'}`,
       });
       setDbExportOpen(false);
       void loadHistory();
@@ -167,258 +242,516 @@ export function ReportsPage() {
     }
   };
 
+  const handleOpenPdfPaperPreview = async () => {
+    if (selectedDatasets.length === 0) {
+      pushToast({ type: 'error', title: 'Pilih minimal 1 tabel laporan untuk pratinjau cetak' });
+      return;
+    }
+    setLoadingPreview(true);
+    try {
+      const preview = await apiRequest<PreviewBundleResponse>('/api/reports/export-database/preview', {
+        method: 'POST',
+        body: {
+          datasets: selectedDatasets,
+          dateFrom,
+          dateTo,
+          timeFrom: timeFrom || undefined,
+          timeTo: timeTo || undefined,
+          format: 'pdf',
+          paperSize,
+          reportTitle: exportTitle.trim() || undefined,
+        },
+      });
+      setPdfPreviewData(preview);
+      setDbExportOpen(false);
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Gagal menyusun pratinjau cetak PDF',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan',
+      });
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
   useRealtimeData(['orders', 'production', 'inventory', 'shipments', 'users', 'outlet_inventory'], () => {
     void load();
   });
 
-  const handleExportCsv = async () => {
-    if (exporting) return;
-    setExporting(true);
+  const handleExportTab = async (fmt: 'pdf' | 'excel') => {
+    if (exportingFormat || selectedTabs.length === 0) return;
+    setExportingFormat(fmt);
     try {
-      await downloadCsvReport(tab, dateFrom, dateTo, createdByFilter || undefined);
-      pushToast({
-        type: 'success',
-        title: 'CSV berhasil diunduh',
-        description: 'UTF-8 BOM aktif dan formula injection telah dinetralkan.',
-      });
+      if (selectedTabs.length === 1) {
+        const singleTab = selectedTabs[0];
+        await downloadTabReport({
+          type: singleTab,
+          dateFrom,
+          dateTo,
+          timeFrom: singleTab === 'production' && timeFrom ? timeFrom : undefined,
+          timeTo: singleTab === 'production' && timeTo ? timeTo : undefined,
+          createdBy: singleTab === 'master_feed' && createdByFilter ? createdByFilter : undefined,
+          format: fmt,
+          paperSize,
+        });
+        pushToast({
+          type: 'success',
+          title: fmt === 'pdf' ? 'PDF Laporan berhasil diunduh' : 'Excel (.xls) Laporan berhasil diunduh',
+          description:
+            singleTab === 'production' && (timeFrom || timeTo)
+              ? `Filter jam: ${timeFrom || '00:00'} s/d ${timeTo || '23:59'} WIB termasuk ringkasan Total Output.`
+              : 'Dokumen siap dibuka atau dibagikan.',
+        });
+      } else if (canDatabaseExport) {
+        const mappedDatasets = Array.from(
+          new Set(selectedTabs.flatMap((t) => TAB_TO_DATASETS[t] ?? []))
+        );
+        const titleLabel =
+          selectedTabs.length === tabs.length
+            ? 'Laporan Gabungan Lengkap (Semua Modul)'
+            : `Laporan Gabungan (${selectedTabs.length} Modul)`;
+        await downloadDatabaseReportBundle({
+          datasets: mappedDatasets,
+          dateFrom,
+          dateTo,
+          timeFrom: selectedTabs.includes('production') && timeFrom ? timeFrom : undefined,
+          timeTo: selectedTabs.includes('production') && timeTo ? timeTo : undefined,
+          format: fmt,
+          paperSize,
+          reportTitle: titleLabel,
+        });
+        pushToast({
+          type: 'success',
+          title: `${fmt === 'pdf' ? 'PDF' : 'Excel (.xls)'} Gabungan (${selectedTabs.length} laporan) berhasil diunduh`,
+          description: `Berisi ${mappedDatasets.length} sub-tabel tergabung dalam 1 dokumen.`,
+        });
+        void loadHistory();
+      } else {
+        for (const t of selectedTabs) {
+          await downloadTabReport({
+            type: t,
+            dateFrom,
+            dateTo,
+            timeFrom: t === 'production' && timeFrom ? timeFrom : undefined,
+            timeTo: t === 'production' && timeTo ? timeTo : undefined,
+            format: fmt,
+            paperSize,
+          });
+        }
+        pushToast({
+          type: 'success',
+          title: `${selectedTabs.length} Laporan ${fmt.toUpperCase()} berhasil diunduh`,
+        });
+      }
     } catch (err) {
       pushToast({
         type: 'error',
-        title: 'Gagal mengekspor CSV',
+        title: `Gagal mengekspor ${fmt.toUpperCase()}`,
         description: err instanceof ApiError ? err.message : '',
       });
     } finally {
-      setExporting(false);
+      setExportingFormat(null);
     }
   };
 
-  const tabs: Array<{ id: ReportTab; label: string; masterOnly?: boolean }> = [
-    ...(isMaster
-      ? [
-        { id: 'master_executive' as const, label: 'Eksekutif Master', masterOnly: true },
-        { id: 'master_branches' as const, label: 'Laporan Semua Daerah / Toko', masterOnly: true },
-        { id: 'master_users' as const, label: 'Kinerja Per Akun', masterOnly: true },
-        { id: 'master_feed' as const, label: 'Semua Inputan User', masterOnly: true },
-      ]
-      : []),
-    { id: 'orders', label: 'Rekap Pesanan (PO)' },
-    { id: 'production', label: 'Produksi & Reject' },
-    { id: 'inventory', label: 'Mutasi & Saldo Stok' },
-    { id: 'shipments', label: 'Rekap Pengiriman (SJ)' },
-  ];
-
-  // Filter rows locally by search query, then paginate cleanly
-  const filteredRows = useMemo(() => {
-    const raw = report?.rows ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return raw;
-    return raw.filter((row) => JSON.stringify(row).toLowerCase().includes(q));
-  }, [report?.rows, search]);
-
-  const totalRows = filteredRows.length;
-  const totalPages = Math.max(Math.ceil(totalRows / pageSize), 1);
-  const safePage = Math.min(page, totalPages);
-  const pagedRows = useMemo(
-    () => filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filteredRows, safePage, pageSize]
+  const tabs: Array<{ id: ReportTab; label: string; masterOnly?: boolean }> = useMemo(
+    () => [
+      ...(isMaster
+        ? [
+            { id: 'master_executive' as const, label: 'Eksekutif Master', masterOnly: true },
+            { id: 'master_branches' as const, label: 'Laporan Semua Daerah / Toko', masterOnly: true },
+            { id: 'master_users' as const, label: 'Kinerja Per Akun', masterOnly: true },
+            { id: 'master_feed' as const, label: 'Semua Inputan User', masterOnly: true },
+          ]
+        : []),
+      { id: 'orders', label: 'Rekap Pesanan (PO)' },
+      { id: 'production', label: 'Produksi & Reject' },
+      { id: 'inventory', label: 'Mutasi & Saldo Stok' },
+      { id: 'shipments', label: 'Rekap Pengiriman (SJ)' },
+    ],
+    [isMaster]
   );
+
+  const totalMatchingRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return selectedTabs.reduce((acc, t) => {
+      const raw = reportsByTab[t]?.rows ?? [];
+      if (!q) return acc + raw.length;
+      return acc + raw.filter((row) => JSON.stringify(row).toLowerCase().includes(q)).length;
+    }, 0);
+  }, [selectedTabs, reportsByTab, search]);
+
+  const hasProductionSelected = selectedTabs.includes('production');
+  const hasFeedSelected = selectedTabs.includes('master_feed');
+  const allTabsSelected = selectedTabs.length === tabs.length;
 
   return (
     <div className="space-y-5">
-      <div className="no-print flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-extrabold tracking-tight text-stone-900">
-              {isMaster ? 'Laporan Lengkap Master & Operasional' : 'Laporan Operasional'}
+      <div className="no-print rounded-2xl border border-[#2A211A] bg-[#1A1613] p-6 text-[#FAF7F2]">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E2C27A]">
+              {isMaster ? 'Akses Master / ' : ''}Tersinkron Realtime Database &amp; Ledger
+            </p>
+            <h1 className="text-2xl font-bold tracking-tight text-[#FAF7F2]">
+              {isMaster ? 'Pusat Laporan Master & Operasional' : 'Pusat Laporan Operasional'}
             </h1>
-            {isMaster && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-0.5 text-xs font-bold text-white">
-                <ShieldCheck className="h-3.5 w-3.5 text-slate-300" /> AKSES MASTER
-              </span>
-            )}
+            <p className="max-w-2xl text-xs text-[#C8BEB3]">
+              {isMaster
+                ? 'Pilih modul laporan di bawah untuk menelaah ringkasan eksekutif outlet, kinerja akun, audit inputan, produksi, stok, hingga ekspor multi-tabel PDF & Excel.'
+                : 'Telaah & unduh laporan pesanan cabang, produksi, saldo stok, dan pengiriman dalam format PDF & Excel.'}
+            </p>
           </div>
-          <p className="mt-1 text-sm text-stone-500">
-            {isMaster
-              ? 'Termasuk laporan eksklusif Master: ringkasan eksekutif per outlet, kinerja tiap akun user, dan audit semua inputan.'
-              : 'Angka laporan cocok langsung dengan database & ledger · Dilengkapi pencarian & pagination.'}
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
           {canDatabaseExport && (
-            <>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
                   void loadHistory();
                   setHistoryOpen(true);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D332B] bg-[#231D18] px-3.5 py-2.5 text-xs font-semibold text-[#FAF7F2] transition-colors hover:border-[#C9921A] hover:bg-[#2A211A]"
               >
-                <History className="h-4 w-4 text-slate-500" /> Histori Unduhan ({downloadHistory.length})
+                <History className="h-4 w-4 text-[#E2C27A]" /> Histori Unduhan ({downloadHistory.length})
               </button>
               <button
                 type="button"
                 onClick={() => setDbExportOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-blue-700"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-4 py-2.5 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014]"
               >
-                <Database className="h-4 w-4" /> Unduh Laporan Database (Pilih Ceklis)
+                <Database className="h-4 w-4" /> Unduh Laporan Database (Multi-Sheet)
               </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#DDD4C4] bg-white px-3.5 py-2 text-xs font-bold text-stone-700 hover:bg-stone-50"
-          >
-            <Printer className="h-4 w-4" /> Cetak / PDF
-          </button>
-          {can('reports:export') && (
-            <button
-              type="button"
-              disabled={exporting}
-              onClick={() => void handleExportCsv()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              <Download className="h-4 w-4" /> {exporting ? 'Menyiapkan CSV...' : 'Ekspor Tab Ini (CSV)'}
-            </button>
+            </div>
           )}
         </div>
       </div>
 
-      {/* Controls */}
-      <div className="no-print space-y-3 rounded-2xl border border-[#E8E2D6] bg-white p-4">
-        <div className="flex flex-wrap gap-1.5">
-          {tabs.map((t) => (
+      {/* Zone 2: Structured 2-Row Filter & Export Control Bar */}
+      <div className="no-print space-y-3 rounded-2xl border border-[#DDD4C7] bg-white p-4">
+        {/* Row A: Multi-Select Jenis Laporan (+ Select All) + Periode Tanggal + Aksi Ekspor */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <MultiSelect
+              ariaLabel="Pilih satu atau lebih jenis laporan"
+              prefixLabel="Laporan"
+              allLabel="Semua Laporan"
+              className="min-w-[275px]"
+              values={selectedTabs}
+              onChange={(vals) => {
+                setSelectedTabs(vals as ReportTab[]);
+                resetAllPages();
+              }}
+              options={tabs.map((t) => ({
+                value: t.id,
+                label: t.label,
+                badge: t.masterOnly ? 'MASTER' : 'OPS',
+                dotColor: t.masterOnly ? 'gold' : 'sky',
+              }))}
+            />
+
             <button
-              key={t.id}
               type="button"
               onClick={() => {
-                setTab(t.id);
-                setPage(1);
-                setSearch('');
+                if (allTabsSelected) {
+                  setSelectedTabs([tabs[0].id]);
+                } else {
+                  setSelectedTabs(tabs.map((t) => t.id));
+                }
+                resetAllPages();
               }}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${tab === t.id
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                }`}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors ${
+                allTabsSelected
+                  ? 'border-[#1E1A16] bg-[#1E1A16] text-[#E2C27A]'
+                  : 'border-[#DDD4C7] bg-[#FAF7F2] text-[#1E1A16] hover:border-[#C9921A]'
+              }`}
             >
-              {t.label}
+              {allTabsSelected ? (
+                <CheckSquare className="h-3.5 w-3.5" />
+              ) : (
+                <Square className="h-3.5 w-3.5 text-[#7A7065]" />
+              )}
+              <span>{allTabsSelected ? 'Semua Aktif' : 'Pilih Semua'}</span>
             </button>
-          ))}
-        </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#F3EFE6] pt-3">
-          <div className="flex flex-wrap items-center gap-2 flex-1">
-            <div className="relative min-w-[200px] flex-1 max-w-sm">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
+            <div className="flex items-center gap-2 rounded-xl border border-[#DDD4C7] bg-[#FAF7F2] px-3 py-2 text-xs">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#7A7065]">
+                Periode
+              </span>
               <input
-                type="search"
-                value={search}
+                type="date"
+                aria-label="Dari tanggal"
+                value={dateFrom}
                 onChange={(e) => {
-                  setSearch(e.target.value);
-                  setPage(1);
+                  setDateFrom(e.target.value);
+                  resetAllPages();
                 }}
-                placeholder="Cari di dalam tabel laporan..."
-                className="w-full rounded-xl border border-[#E2DACB] bg-[#FAF8F4] py-1.5 pl-8 pr-3 text-xs outline-none focus:border-amber-500 focus:bg-white"
+                className="bg-transparent font-mono font-semibold text-[#1E1A16] outline-none"
+              />
+              <span className="text-[#8E857B]">s/d</span>
+              <input
+                type="date"
+                aria-label="Sampai tanggal"
+                value={dateTo}
+                onChange={(e) => {
+                  setDateTo(e.target.value);
+                  resetAllPages();
+                }}
+                className="bg-transparent font-mono font-semibold text-[#1E1A16] outline-none"
               />
             </div>
-
-            {tab === 'master_feed' && (
-              <select
-                aria-label="Filter user penginput"
-                value={createdByFilter}
-                onChange={(e) => {
-                  setCreatedByFilter(e.target.value);
-                  setPage(1);
-                }}
-                className="rounded-xl border border-[#E2DACB] bg-white px-3 py-1.5 text-xs font-medium text-stone-700"
-              >
-                <option value="">Semua Akun User</option>
-                {usersDir.map((u) => (
-                  <option key={u.user_id} value={u.user_id}>
-                    {u.full_name}
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-[#E2DACB] bg-[#FAF8F4] px-3 py-1.5 text-xs">
-            <span className="font-semibold text-stone-500">Rentang:</span>
-            <input
-              type="date"
-              aria-label="Dari tanggal"
-              value={dateFrom}
-              onChange={(e) => {
-                setDateFrom(e.target.value);
-                setPage(1);
-              }}
-              className="bg-transparent font-mono text-stone-900 outline-none"
-            />
-            <span className="text-stone-400">–</span>
-            <input
-              type="date"
-              aria-label="Sampai tanggal"
-              value={dateTo}
-              onChange={(e) => {
-                setDateTo(e.target.value);
-                setPage(1);
-              }}
-              className="bg-transparent font-mono text-stone-900 outline-none"
-            />
+          {/* Compact Export Group for Selected Report(s) */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#DDD4C7] bg-white px-3 py-2 text-xs font-semibold text-[#1E1A16] hover:bg-[#FAF7F2]"
+            >
+              <Printer className="h-3.5 w-3.5 text-[#5E564C]" /> Cetak
+            </button>
+            {can('reports:export') && (
+              <>
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleExportTab('pdf')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E1A16] px-3.5 py-2 text-xs font-semibold text-[#E2C27A] hover:bg-[#2A211A] disabled:opacity-50"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  {exportingFormat === 'pdf'
+                    ? 'Menyusun...'
+                    : selectedTabs.length > 1
+                      ? `PDF (${selectedTabs.length})`
+                      : 'PDF'}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleExportTab('excel')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  {exportingFormat === 'excel'
+                    ? 'Menyusun...'
+                    : selectedTabs.length > 1
+                      ? `Excel (${selectedTabs.length})`
+                      : 'Excel (.xls)'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Active Multi-Selection Chips (visible when > 1 report is active) */}
+        {selectedTabs.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-[#EFEAE1] pt-2.5">
+            <span className="mr-1 text-[11px] font-semibold text-[#5E564C]">
+              Menampilkan {selectedTabs.length} laporan:
+            </span>
+            {selectedTabs.map((tId) => {
+              const info = tabs.find((x) => x.id === tId);
+              if (!info) return null;
+              return (
+                <span
+                  key={tId}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#DDD4C7] bg-[#FAF7F2] py-0.5 pl-2.5 pr-1.5 text-[11px] font-semibold text-[#1E1A16]"
+                >
+                  <span>{info.label}</span>
+                  <button
+                    type="button"
+                    aria-label={`Hapus ${info.label}`}
+                    onClick={() => {
+                      if (selectedTabs.length <= 1) return;
+                      setSelectedTabs((prev) => prev.filter((x) => x !== tId));
+                    }}
+                    className="flex h-4 w-4 items-center justify-center rounded-full text-[#7A7065] transition-colors hover:bg-[#ECE5DC] hover:text-[#1E1A16]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Row B: SearchInput + Contextual Dependent Filters */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#EFEAE1] pt-3">
+          <SearchInput
+            value={search}
+            onChange={(v) => {
+              setSearch(v);
+              resetAllPages();
+            }}
+            placeholder={
+              selectedTabs.length > 1
+                ? `Cari data di seluruh ${selectedTabs.length} laporan aktif...`
+                : 'Cari data di dalam tabel laporan ini...'
+            }
+            resultCount={totalMatchingRows}
+            className="min-w-[240px] flex-1 max-w-md"
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            {hasFeedSelected && (
+              <SingleSelect
+                ariaLabel="Filter user penginput"
+                prefixLabel="User"
+                className="min-w-[215px]"
+                value={createdByFilter}
+                onChange={(val) => {
+                  setCreatedByFilter(val);
+                  resetAllPages();
+                }}
+                options={[
+                  { value: '', label: 'Semua Akun User' },
+                  ...usersDir.map((u) => ({ value: u.user_id, label: u.full_name })),
+                ]}
+              />
+            )}
+
+            {hasProductionSelected && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#DDD4C7] bg-[#FAF7F2] px-3 py-1.5 text-xs">
+                <Clock className="h-3.5 w-3.5 text-[#8E640E]" />
+                <span className="font-semibold text-[#1E1A16]">Jam WIB:</span>
+                <input
+                  type="time"
+                  aria-label="Dari jam produksi"
+                  value={timeFrom}
+                  onChange={(e) => {
+                    setTimeFrom(e.target.value);
+                    resetAllPages();
+                  }}
+                  className="rounded-lg border border-[#DDD4C7] bg-white px-2 py-0.5 font-mono text-xs font-semibold text-[#1E1A16] outline-none"
+                />
+                <span className="text-[#8E857B]">s/d</span>
+                <input
+                  type="time"
+                  aria-label="Sampai jam produksi"
+                  value={timeTo}
+                  onChange={(e) => {
+                    setTimeTo(e.target.value);
+                    resetAllPages();
+                  }}
+                  className="rounded-lg border border-[#DDD4C7] bg-white px-2 py-0.5 font-mono text-xs font-semibold text-[#1E1A16] outline-none"
+                />
+                <div className="inline-flex rounded-lg bg-white p-0.5 ring-1 ring-[#DDD4C7]">
+                  {[
+                    { label: 'Shift 1', from: '06:00', to: '14:00' },
+                    { label: 'Shift 2', from: '14:00', to: '22:00' },
+                    { label: 'Semua', from: '', to: '' },
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => {
+                        setTimeFrom(p.from);
+                        setTimeTo(p.to);
+                        resetAllPages();
+                      }}
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                        timeFrom === p.from && timeTo === p.to
+                          ? 'bg-[#1E1A16] text-[#E2C27A]'
+                          : 'text-[#5E564C] hover:bg-[#FAF7F2]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Printable Report Sheet */}
-      <div className="print-sheet overflow-hidden rounded-2xl border border-[#E8E2D6] bg-white">
-        <div className="p-5">
-          <div className="mb-4 flex flex-wrap items-end justify-between border-b border-[#EFEAE0] pb-4">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wider text-amber-700">
-                {settings?.company_name || 'Jakarta Cheese Factory'} · CheeseOps
-              </p>
-              <h2 className="mt-0.5 text-lg font-extrabold text-stone-900">
-                {tabs.find((t) => t.id === tab)?.label}
-              </h2>
-            </div>
-            <div className="text-right text-xs text-stone-600">
-              <p>
-                Periode:{' '}
-                <strong className="font-mono text-stone-900">
-                  {formatJakartaDate(dateFrom)} – {formatJakartaDate(dateTo)}
-                </strong>
-              </p>
-              <p className="text-[11px] text-stone-400">Zona Waktu: Asia/Jakarta (WIB)</p>
-            </div>
-          </div>
+      {/* Printable Report Sheet(s): renders 1 or multiple selected reports cleanly */}
+      {loading && Object.keys(reportsByTab).length === 0 ? (
+        <div className="rounded-2xl border border-[#DDD4C7] bg-white py-14 text-center text-sm text-[#5E564C]">
+          Menyusun {selectedTabs.length > 1 ? `${selectedTabs.length} laporan` : 'laporan'}...
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {selectedTabs.map((currentTab, sectionIdx) => {
+            const report = reportsByTab[currentTab];
+            const tabMeta = tabs.find((t) => t.id === currentTab);
+            const rawRows = report?.rows ?? [];
+            const q = search.trim().toLowerCase();
+            const filteredRows = q
+              ? rawRows.filter((row) => JSON.stringify(row).toLowerCase().includes(q))
+              : rawRows;
+            const totalRows = filteredRows.length;
+            const totalPages = Math.max(Math.ceil(totalRows / pageSize), 1);
+            const safePage = Math.min(pageByTab[currentTab] ?? 1, totalPages);
+            const pagedRows = filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-          {loading || !report ? (
-            <div className="py-12 text-center text-sm text-stone-500">Menyusun laporan...</div>
-          ) : (
-            <>
-              {/* Totals strip */}
-              <div className="mb-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                {Object.entries(report.totals).map(([k, v]) => (
-                  <div key={k} className="rounded-xl border border-[#EFEAE0] bg-[#FAF8F4] p-3">
-                    <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
-                      {k.replace(/_pct$/, ' (%)').replace(/_/g, ' ')}
-                    </p>
-                    <p className="mt-1 font-mono text-xl font-extrabold text-stone-900 tabular-nums">
-                      {k.endsWith('_pct') ? `${v}%` : v}
-                    </p>
+            return (
+              <div
+                key={currentTab}
+                className="print-sheet overflow-hidden rounded-2xl border border-[#DDD4C7] bg-white"
+              >
+                <div className="p-5">
+                  <div className="mb-4 flex flex-wrap items-end justify-between border-b border-[#EAE2D7] pb-4">
+                    <div className="flex items-start gap-3">
+                      {selectedTabs.length > 1 && (
+                        <span className="mt-0.5 inline-flex h-7 min-w-[28px] items-center justify-center rounded-lg bg-[#1E1A16] px-2 font-mono text-xs font-bold text-[#E2C27A]">
+                          {String(sectionIdx + 1).padStart(2, '0')}
+                        </span>
+                      )}
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-wider text-[#8E640E]">
+                          {settings?.company_name || 'Jakarta Cheese Factory'} · CheeseOps
+                        </p>
+                        <h2 className="mt-0.5 text-lg font-bold text-[#1E1A16]">
+                          {tabMeta?.label}
+                        </h2>
+                      </div>
+                    </div>
+                    <div className="text-right text-xs text-[#5E564C]">
+                      <p>
+                        Periode:{' '}
+                        <strong className="font-mono text-[#1E1A16]">
+                          {formatJakartaDate(dateFrom)} s/d {formatJakartaDate(dateTo)}
+                        </strong>
+                      </p>
+                      {currentTab === 'production' && (timeFrom || timeTo) && (
+                        <p className="font-mono text-[11px] font-semibold text-blue-700">
+                          Filter Jam: {timeFrom || '00:00'} s/d {timeTo || '23:59'} WIB
+                        </p>
+                      )}
+                      <p className="text-[11px] text-[#7A7065]">Zona Waktu: Asia/Jakarta (WIB)</p>
+                    </div>
                   </div>
-                ))}
-              </div>
 
-              {pagedRows.length === 0 ? (
-                <EmptyState
-                  title="Tidak ada data laporan pada periode/filter ini"
-                  description="Coba perluas rentang tanggal atau ubah kata kunci pencarian."
-                />
-              ) : (
-                <div className="overflow-x-auto">
+                  {!report ? (
+                    <div className="py-10 text-center text-xs text-[#5E564C]">
+                      Memuat {tabMeta?.label}...
+                    </div>
+                  ) : (
+                    <>
+                      {/* Totals strip */}
+                      <div className="mb-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        {Object.entries(report.totals).map(([k, v]) => (
+                          <div key={k} className="rounded-xl border border-[#EAE2D7] bg-[#FAF7F2] p-3">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5E564C]">
+                              {k.replace(/_pct$/, ' (%)').replace(/_/g, ' ')}
+                            </p>
+                            <p className="mt-1 font-mono text-xl font-bold text-[#1E1A16] tabular-nums">
+                              {k.endsWith('_pct') ? `${v}%` : v}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+
+                      {pagedRows.length === 0 ? (
+                        <EmptyState
+                          title="Tidak ada data laporan pada periode/filter ini"
+                          description="Coba perluas rentang tanggal atau ubah kata kunci pencarian."
+                        />
+                      ) : (
+                        <div className="overflow-x-auto">
                   {/* MASTER BRANCHES / REGIONAL STORES REPORT */}
                   {report.type === 'master_branches' && (
                     <table className="w-full text-left text-xs">
@@ -653,7 +986,14 @@ export function ReportsPage() {
                               <span className="font-mono font-semibold">{o.outlet_code}</span> · {o.outlet_name}
                             </td>
                             <td className="px-3 py-2.5">
-                              <AuthorBadge name={o.created_by_name} role={o.created_by_role} />
+                              <AuthorBadge
+                                name={o.created_by_name}
+                                role={o.created_by_role}
+                                updatedByName={o.updated_by_name}
+                                entityTable="orders"
+                                entityId={o.id}
+                                entityLabel={o.order_no}
+                              />
                             </td>
                             <td className="px-3 py-2.5">
                               <OrderStatusBadge status={o.status} />
@@ -699,6 +1039,9 @@ export function ReportsPage() {
                                 name={String(r.created_by_name || r.pic_name)}
                                 role={String(r.created_by_role || 'Produksi')}
                                 updatedByName={r.updated_by_name ? String(r.updated_by_name) : null}
+                                entityTable="production_batches"
+                                entityId={r.batch_id ? String(r.batch_id) : undefined}
+                                entityLabel={String(r.batch_no)}
                               />
                             </td>
                             <td className="px-3 py-2.5 font-semibold">{String(r.product_name)}</td>
@@ -708,7 +1051,7 @@ export function ReportsPage() {
                             <td className="px-3 py-2.5 text-right font-mono font-bold text-rose-700">
                               {Number(r.reject_qty)}
                             </td>
-                            <td className="px-3 py-2.5 text-stone-500">{String(r.reject_reason || '—')}</td>
+                            <td className="px-3 py-2.5 text-stone-500">{String(r.reject_reason || '-')}</td>
                             <td className="px-3 py-2.5 text-right font-mono">{Number(r.allocated_qty)}</td>
                             <td className="px-3 py-2.5 text-right font-mono">{Number(r.free_stock_qty)}</td>
                           </tr>
@@ -785,7 +1128,14 @@ export function ReportsPage() {
                               <span className="font-mono font-semibold">{s.outlet_code}</span> · {s.outlet_name}
                             </td>
                             <td className="px-3 py-2.5">
-                              <AuthorBadge name={s.created_by_name} role={s.created_by_role} />
+                              <AuthorBadge
+                                name={s.created_by_name}
+                                role={s.created_by_role}
+                                updatedByName={s.updated_by_name}
+                                entityTable="shipments"
+                                entityId={s.id}
+                                entityLabel={s.shipment_no}
+                              />
                             </td>
                             <td className="px-3 py-2.5 font-mono text-[11px]">{s.order_nos.join(', ')}</td>
                             <td className="px-3 py-2.5 text-right font-mono font-bold">
@@ -803,24 +1153,32 @@ export function ReportsPage() {
                       </tbody>
                     </table>
                   )}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
-              )}
-            </>
-          )}
-        </div>
 
-        {/* Pagination on EVERY report tab! */}
-        {!loading && report && totalRows > 0 && (
-          <PaginationBar
-            page={safePage}
-            totalPages={totalPages}
-            total={totalRows}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
-        )}
-      </div>
+                {report && totalRows > 0 && (
+                  <PaginationBar
+                    page={safePage}
+                    totalPages={totalPages}
+                    total={totalRows}
+                    pageSize={pageSize}
+                    onPageChange={(nextP) =>
+                      setPageByTab((prev) => ({ ...prev, [currentTab]: nextP }))
+                    }
+                    onPageSizeChange={(nextSize) => {
+                      setPageSize(nextSize);
+                      resetAllPages();
+                    }}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* MASTER & SUPERVISOR: MULTI-DATASET DATABASE REPORT DOWNLOAD MODAL */}
       <Modal
@@ -876,31 +1234,84 @@ export function ReportsPage() {
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">Format File Unduhan</label>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Format Laporan (PDF &amp; Excel)</label>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => setExportFormat('excel')}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
-                    exportFormat === 'excel'
-                      ? 'border-blue-600 bg-blue-50 text-blue-800'
-                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                  }`}
+                  onClick={() => setExportFormat('pdf')}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${exportFormat === 'pdf'
+                    ? 'border-blue-600 bg-blue-50 text-blue-800'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    }`}
                 >
-                  <FileSpreadsheet className="h-4 w-4" /> Excel Multi-Sheet (.xls)
+                  <FileText className="h-4 w-4" /> PDF Profesional (.pdf)
                 </button>
                 <button
                   type="button"
-                  onClick={() => setExportFormat('csv')}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
-                    exportFormat === 'csv'
-                      ? 'border-blue-600 bg-blue-50 text-blue-800'
-                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                  }`}
+                  onClick={() => setExportFormat('excel')}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${exportFormat === 'excel'
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    }`}
                 >
-                  <Download className="h-4 w-4" /> CSV Gabungan (.csv)
+                  <FileSpreadsheet className="h-4 w-4" /> Excel Multi-Sheet (.xls)
                 </button>
               </div>
+            </div>
+          </div>
+
+          {/* Paper Size & Production Time Range Controls */}
+          <div className="grid grid-cols-1 gap-3 rounded-xl border border-blue-100 bg-blue-50/40 p-3.5 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                Ukuran &amp; Orientasi Kertas PDF
+              </label>
+              <SingleSelect
+                ariaLabel="Ukuran kertas PDF"
+                value={paperSize}
+                onChange={(v) => setPaperSize(v as PaperSizeOption)}
+                className="w-full"
+                options={(Object.keys(PAPER_CSS_MAP) as PaperSizeOption[]).map((k) => ({
+                  value: k,
+                  label: PAPER_CSS_MAP[k].label,
+                  dotColor: 'gold' as const,
+                }))}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                Filter Jam Produksi (Opsional: Dari Jam s/d Sampai Jam WIB)
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="time"
+                  value={timeFrom}
+                  onChange={(e) => setTimeFrom(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                />
+                <span className="text-xs font-bold text-slate-400">–</span>
+                <input
+                  type="time"
+                  value={timeTo}
+                  onChange={(e) => setTimeTo(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                />
+                {(timeFrom || timeTo) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTimeFrom('');
+                      setTimeTo('');
+                    }}
+                    className="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10px] font-bold text-slate-600 hover:bg-slate-100"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              <p className="mt-1 text-[10px] text-slate-500">
+                Otomatis menghitung baris <strong>TOTAL OUTPUT &amp; % Reject</strong> pada sub-laporan Produksi.
+              </p>
             </div>
           </div>
 
@@ -940,11 +1351,10 @@ export function ReportsPage() {
                         key={item.id}
                         type="button"
                         onClick={() => toggleDataset(item.id)}
-                        className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition ${
-                          checked
-                            ? 'border-blue-500 bg-blue-50/50'
-                            : 'border-slate-200 bg-white hover:bg-slate-50'
-                        }`}
+                        className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition ${checked
+                          ? 'border-blue-500 bg-blue-50/50'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                          }`}
                       >
                         {checked ? (
                           <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
@@ -965,7 +1375,7 @@ export function ReportsPage() {
             ))}
           </div>
 
-          <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-4">
             <button
               type="button"
               onClick={() => setDbExportOpen(false)}
@@ -973,19 +1383,285 @@ export function ReportsPage() {
             >
               Batal
             </button>
-            <button
-              type="button"
-              disabled={exportingDb || selectedDatasets.length === 0}
-              onClick={() => void handleDatabaseExport()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
-            >
-              <Download className="h-4 w-4" />
-              {exportingDb
-                ? 'Menyusun Laporan...'
-                : `Download ${selectedDatasets.length} Laporan (${exportFormat === 'excel' ? '.xls' : '.csv'})`}
-            </button>
+            {exportFormat === 'pdf' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={loadingPreview || selectedDatasets.length === 0}
+                  onClick={() => void handleOpenPdfPaperPreview()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-4 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+                >
+                  <Printer className="h-4 w-4" />
+                  {loadingPreview ? 'Menyiapkan Pratinjau...' : 'Atur Kertas & Cetak PDF'}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingDb || selectedDatasets.length === 0}
+                  onClick={() => void handleDatabaseExport('pdf')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-5 py-2 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014] disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4" />
+                  {exportingDb
+                    ? 'Menyusun PDF...'
+                    : `Download PDF Langsung (${selectedDatasets.length} Sub)`}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={exportingDb || selectedDatasets.length === 0}
+                onClick={() => void handleDatabaseExport('excel')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                {exportingDb
+                  ? 'Menyusun Excel...'
+                  : `Download Excel Multi-Sheet (${selectedDatasets.length} Sheet .xls)`}
+              </button>
+            )}
           </div>
         </div>
+      </Modal>
+
+      {/* DESIGNED CORPORATE PDF PAPER-SETUP & PRINT PREVIEW MODAL */}
+      <Modal
+        open={Boolean(pdfPreviewData)}
+        onClose={() => setPdfPreviewData(null)}
+        title="Pratinjau Cetak PDF Profesional (Atur Kertas)"
+        subtitle="Desain dokumen resmi Jakarta Cheese Factory dengan sub-tabel terstruktur sesuai database yang dipilih."
+        maxWidth="max-w-5xl"
+      >
+        {pdfPreviewData && (
+          <div className="space-y-4">
+            <style>{`@media print { @page { size: ${PAPER_CSS_MAP[paperSize].cssSize}; margin: 10mm; } }`}</style>
+            <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E8E4DA] bg-[#FAF9F5] p-3">
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-bold text-[#141619]">Bentuk Kertas:</label>
+                <select
+                  value={paperSize}
+                  onChange={(e) => setPaperSize(e.target.value as PaperSizeOption)}
+                  className="rounded-lg border border-[#DDD7C9] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#141619] outline-none focus:border-[#D99B16]"
+                >
+                  {(Object.keys(PAPER_CSS_MAP) as PaperSizeOption[]).map((k) => (
+                    <option key={k} value={k}>
+                      {PAPER_CSS_MAP[k].label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDatabaseExport('pdf')}
+                  disabled={exportingDb}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#DDD7C9] bg-white px-3.5 py-2 text-xs font-bold text-[#141619] hover:bg-[#FAF9F5]"
+                >
+                  <Download className="h-4 w-4 text-[#C48B11]" /> Download PDF Langsung
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#C9921A] px-4 py-2 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014]"
+                >
+                  <Printer className="h-4 w-4" /> Cetak / Simpan sebagai PDF
+                </button>
+              </div>
+            </div>
+
+            {/* Designed Executive JCF Corporate Document Sheet */}
+            <div className="print-sheet space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-7 shadow-sm">
+              {/* Luxury Obsidian & Gold Masthead with Official JCF Logo */}
+              <div className="relative overflow-hidden rounded-xl border border-[#2A211A] bg-[#1A1613] px-6 py-5 text-[#FAF7F2]">
+                <div className="absolute inset-x-0 top-0 h-1 bg-[#C9921A]" />
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-4">
+                    <img
+                      src="/jcf-logo.png"
+                      alt="Jakarta Cheese Factory"
+                      className="h-14 w-14 shrink-0 rounded-xl border border-[#E8B229]/50 bg-[#141414] object-cover"
+                    />
+                    <div>
+                      <p className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-[#F4C954]">
+                        {pdfPreviewData.meta.companyName} · OFFICIAL OPERATIONAL REPORT
+                      </p>
+                      <h3 className="mt-1 text-lg font-extrabold tracking-tight text-white">
+                        {pdfPreviewData.meta.reportTitle}
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-zinc-400">
+                        Dokumen Resmi Operasional &amp; Audit Internal · Zona Waktu Asia/Jakarta (WIB)
+                      </p>
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[#E8B229]/40 bg-black/35 px-4 py-2.5 text-right text-[11px]">
+                    <p className="font-mono text-[10px] font-extrabold tracking-wider text-[#F4C954]">
+                      CHEESEOPS ERP / WMS
+                    </p>
+                    <p className="mt-0.5 text-zinc-200">
+                      Kertas: <strong>{PAPER_CSS_MAP[paperSize].label.split(' (')[0]}</strong>
+                    </p>
+                    <p className="font-mono text-[10px] text-zinc-400">
+                      Ref: JCF-{pdfPreviewData.meta.dateTo.replace(/-/g, '')}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* 4 Rounded Executive Metadata Cards */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-xl border border-[#E8E4DA] border-l-[3px] border-l-[#E6AE24] bg-[#FAF9F5] px-3.5 py-2.5">
+                  <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#A6740A]">Periode Laporan</p>
+                  <p className="mt-0.5 font-mono text-xs font-extrabold text-[#141619]">
+                    {pdfPreviewData.meta.dateFrom} s/d {pdfPreviewData.meta.dateTo}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-zinc-500">
+                    {pdfPreviewData.meta.timeRangeLabel
+                      ? `Jam: ${pdfPreviewData.meta.timeRangeLabel}`
+                      : 'Seluruh Jam Operasional'}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#E8E4DA] border-l-[3px] border-l-[#E6AE24] bg-[#FAF9F5] px-3.5 py-2.5">
+                  <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#A6740A]">PIC Pengunduh</p>
+                  <p className="mt-0.5 truncate text-xs font-extrabold text-[#141619]">{pdfPreviewData.meta.picName}</p>
+                  <p className="mt-0.5 truncate text-[10px] text-zinc-500">{pdfPreviewData.meta.picRoles}</p>
+                </div>
+                <div className="rounded-xl border border-[#E8E4DA] border-l-[3px] border-l-[#E6AE24] bg-[#FAF9F5] px-3.5 py-2.5">
+                  <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#A6740A]">Tanggal Cetak (WIB)</p>
+                  <p className="mt-0.5 font-mono text-xs font-extrabold text-[#141619]">
+                    {pdfPreviewData.meta.generatedAtWib}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-zinc-500">Tersinkron Realtime Database</p>
+                </div>
+                <div className="rounded-xl border border-[#E8E4DA] border-l-[3px] border-l-[#E6AE24] bg-[#FAF9F5] px-3.5 py-2.5">
+                  <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#A6740A]">Cakupan Dokumen</p>
+                  <p className="mt-0.5 text-xs font-extrabold text-[#141619]">
+                    {pdfPreviewData.sheets.length} Sub-Laporan
+                  </p>
+                  <p className="mt-0.5 font-mono text-[10px] text-zinc-500">
+                    {pdfPreviewData.sheets.reduce((s, sh) => s + sh.rows.length, 0)} Total Baris Data
+                  </p>
+                </div>
+              </div>
+
+              {/* Sub-sections matching selected database tables */}
+              {pdfPreviewData.sheets.map((sheet, idx) => (
+                <div key={sheet.id} className="space-y-2.5">
+                  <div className="flex items-center justify-between border-b border-[#E8E4DA] pb-2">
+                    <div className="flex items-center gap-2.5">
+                      <span className="inline-flex h-6 min-w-[28px] items-center justify-center rounded-md bg-[#111214] px-1.5 font-mono text-[11px] font-extrabold text-[#F4C954]">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <h4 className="text-sm font-extrabold tracking-tight text-[#141619]">
+                        {sheet.title}
+                      </h4>
+                    </div>
+                    <span className="rounded-full border border-[#EDD388] bg-[#FDF8E8] px-2.5 py-0.5 font-mono text-[10px] font-bold text-[#9A6B08]">
+                      {sheet.rows.length} baris
+                    </span>
+                  </div>
+                  {sheet.rows.length === 0 ? (
+                    <p className="rounded-xl border border-[#EAE6DD] bg-[#FAF9F5] px-4 py-3 text-center text-xs italic text-zinc-400">
+                      Tidak ada catatan pada rentang tanggal/jam yang dipilih.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-[#E6E2D8]">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="border-b-2 border-[#E6AE24] bg-[#1B1D22] text-[10px] font-bold uppercase tracking-wide text-white">
+                          <tr>
+                            {sheet.headers.map((h, hi) => (
+                              <th
+                                key={h}
+                                className={`whitespace-nowrap px-3 py-2.5 ${hi === 0 ? 'text-[#F4C954]' : 'text-white'}`}
+                              >
+                                {h}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#EFECE4]">
+                          {sheet.rows.map((row, rIdx) => {
+                            const isTotalRow = String(row[0] ?? '').toUpperCase().startsWith('TOTAL');
+                            return (
+                              <tr
+                                key={rIdx}
+                                className={
+                                  isTotalRow
+                                    ? 'border-t-2 border-[#E6AE24] bg-[#FDF8E8] font-extrabold text-[#111214]'
+                                    : rIdx % 2 === 1
+                                      ? 'bg-[#FAF9F5]'
+                                      : 'bg-white'
+                                }
+                              >
+                                {row.map((cell, cIdx) => (
+                                  <td
+                                    key={cIdx}
+                                    className={`px-3 py-2 align-top leading-relaxed ${cIdx === 0 ? 'font-bold text-[#141619]' : 'text-[#3A3E47]'}`}
+                                  >
+                                    {cell === null || cell === undefined || cell === '' ? '-' : String(cell)}
+                                  </td>
+                                ))}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              ))}
+
+              {/* Executive Verification & Approval Signature Block */}
+              <div className="rounded-xl border border-[#E8E4DA] bg-[#FAF9F5] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E8E4DA] pb-2">
+                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-[#A6740A]">
+                    Verifikasi &amp; Pengesahan Dokumen
+                  </p>
+                  <p className="font-mono text-[10px] text-zinc-500">
+                    Dicetak otomatis dari CheeseOps WMS · {pdfPreviewData.meta.generatedAtWib}
+                  </p>
+                </div>
+                <div className="mt-4 grid grid-cols-3 gap-6 text-center text-[11px]">
+                  <div>
+                    <p className="font-bold text-zinc-500">Disiapkan Oleh (PIC)</p>
+                    <div className="mx-auto mt-10 w-36 border-b border-dashed border-zinc-400" />
+                    <p className="mt-1.5 font-extrabold text-[#141619]">{pdfPreviewData.meta.picName}</p>
+                    <p className="text-[10px] text-zinc-500">{pdfPreviewData.meta.picRoles}</p>
+                  </div>
+                  <div>
+                    <p className="font-bold text-zinc-500">Diperiksa Oleh</p>
+                    <div className="mx-auto mt-10 w-36 border-b border-dashed border-zinc-400" />
+                    <p className="mt-1.5 font-extrabold text-[#141619]">( ............................ )</p>
+                    <p className="text-[10px] text-zinc-500">Supervisor Operasional</p>
+                  </div>
+                  <div>
+                    <p className="font-bold text-zinc-500">Disetujui Oleh</p>
+                    <div className="mx-auto mt-10 w-36 border-b border-dashed border-zinc-400" />
+                    <p className="mt-1.5 font-extrabold text-[#141619]">( ............................ )</p>
+                    <p className="text-[10px] text-zinc-500">Master / Manajemen JCF</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Document Footer */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E6AE24] pt-2.5 text-[10px] text-zinc-500">
+                <div className="flex items-center gap-2">
+                  <img
+                    src="/daysheet-logo.png"
+                    alt="DaySheet.id"
+                    className="h-4 w-4 rounded-full border border-[#E8E4DA] bg-white object-contain"
+                  />
+                  <span>
+                    {pdfPreviewData.meta.companyName} · Copyright by{' '}
+                    <strong className="font-extrabold text-teal-700">DaySheet.id</strong> · PIC:{' '}
+                    {pdfPreviewData.meta.picName}
+                  </span>
+                </div>
+                <span className="rounded-full bg-[#111214] px-2.5 py-0.5 font-mono text-[9px] font-bold text-[#F4C954]">
+                  Dokumen Resmi JCF WMS
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* REPORT DOWNLOAD HISTORY MODAL (PIC WHO CREATED/DOWNLOADED REPORTS) */}
@@ -1023,7 +1699,7 @@ export function ReportsPage() {
                       <AuthorBadge name={h.pic_name} role={h.pic_role} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-700">
-                      {h.date_from && h.date_to ? `${h.date_from} s/d ${h.date_to}` : '—'}
+                      {h.date_from && h.date_to ? `${h.date_from} s/d ${h.date_to}` : '-'}
                     </td>
                     <td className="px-3 py-2.5">
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">

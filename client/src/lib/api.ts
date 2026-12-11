@@ -151,7 +151,10 @@ export async function downloadDatabaseReportBundle(payload: {
   datasets: string[];
   dateFrom: string;
   dateTo: string;
-  format: 'excel' | 'csv';
+  timeFrom?: string;
+  timeTo?: string;
+  format: 'excel' | 'pdf' | 'csv';
+  paperSize?: 'A4_PORTRAIT' | 'A4_LANDSCAPE' | 'F4_LANDSCAPE' | 'LETTER_LANDSCAPE';
   reportTitle?: string;
 }): Promise<void> {
   const token = getStoredToken();
@@ -168,11 +171,134 @@ export async function downloadDatabaseReportBundle(payload: {
     throw new ApiError(res.status, err.error || 'Gagal mengunduh laporan database');
   }
   const blob = await res.blob();
-  const ext = payload.format === 'csv' ? 'csv' : 'xls';
+  const ext = payload.format === 'pdf' ? 'pdf' : payload.format === 'csv' ? 'csv' : 'xls';
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = objectUrl;
-  link.download = `cheeseops-database-${payload.dateFrom}_${payload.dateTo}.${ext}`;
+  link.download = `cheeseops-laporan-${payload.dateFrom}_${payload.dateTo}.${ext}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export async function downloadTabReport(params: {
+  type: ExportableReportType;
+  dateFrom: string;
+  dateTo: string;
+  timeFrom?: string;
+  timeTo?: string;
+  createdBy?: string;
+  format: 'pdf' | 'excel';
+  paperSize?: 'A4_PORTRAIT' | 'A4_LANDSCAPE' | 'F4_LANDSCAPE' | 'LETTER_LANDSCAPE';
+}): Promise<void> {
+  const token = getStoredToken();
+  const qs = new URLSearchParams({
+    type: params.type,
+    dateFrom: params.dateFrom,
+    dateTo: params.dateTo,
+    format: params.format,
+    ...(params.timeFrom ? { timeFrom: params.timeFrom } : {}),
+    ...(params.timeTo ? { timeTo: params.timeTo } : {}),
+    ...(params.createdBy ? { createdBy: params.createdBy } : {}),
+    ...(params.paperSize ? { paperSize: params.paperSize } : {}),
+  });
+  const res = await fetch(`/api/reports/export-tab?${qs.toString()}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Gagal mengunduh laporan' }));
+    throw new ApiError(res.status, err.error || 'Gagal mengunduh laporan');
+  }
+  const blob = await res.blob();
+  const ext = params.format === 'excel' ? 'xls' : 'pdf';
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `cheeseops-${params.type}-${params.dateFrom}_${params.dateTo}.${ext}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export async function downloadDashboardPdf(
+  dateFrom: string,
+  dateTo: string,
+  paperSize: 'A4_PORTRAIT' | 'A4_LANDSCAPE' | 'F4_LANDSCAPE' | 'LETTER_LANDSCAPE' = 'A4_LANDSCAPE'
+): Promise<void> {
+  const token = getStoredToken();
+  const qs = new URLSearchParams({ dateFrom, dateTo, paperSize });
+  const res = await fetch(`/api/dashboard/pdf?${qs.toString()}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Gagal mengunduh PDF Dashboard' }));
+    throw new ApiError(res.status, err.error || 'Gagal mengunduh PDF Dashboard');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `cheeseops-dashboard-${dateFrom}_${dateTo}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export async function downloadShipmentPdf(shipmentId: string, shipmentNo: string): Promise<void> {
+  const token = getStoredToken();
+  const res = await fetch(`/api/shipments/${encodeURIComponent(shipmentId)}/pdf`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Gagal mengunduh PDF Surat Jalan' }));
+    throw new ApiError(res.status, err.error || 'Gagal mengunduh PDF Surat Jalan');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  const safeName = shipmentNo.replace(/[^a-zA-Z0-9_-]/g, '-');
+  link.download = `${safeName}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export async function downloadRawMaterialReport(params: {
+  month?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  granularity: 'daily' | 'weekly' | 'monthly';
+  format: 'pdf' | 'excel';
+  paperSize?: 'A4_PORTRAIT' | 'A4_LANDSCAPE' | 'F4_LANDSCAPE' | 'LETTER_LANDSCAPE';
+}): Promise<void> {
+  const token = getStoredToken();
+  const qs = new URLSearchParams({
+    granularity: params.granularity,
+    format: params.format,
+    ...(params.month ? { month: params.month } : {}),
+    ...(params.dateFrom ? { dateFrom: params.dateFrom } : {}),
+    ...(params.dateTo ? { dateTo: params.dateTo } : {}),
+    ...(params.paperSize ? { paperSize: params.paperSize } : {}),
+  });
+  const res = await fetch(`/api/raw-materials/report/export?${qs.toString()}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Gagal mengunduh laporan bahan baku' }));
+    throw new ApiError(res.status, err.error || 'Gagal mengunduh laporan bahan baku');
+  }
+  const blob = await res.blob();
+  const ext = params.format === 'excel' ? 'xls' : 'pdf';
+  const tag = params.month || `${params.dateFrom || 'awal'}_${params.dateTo || 'akhir'}`;
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `cheeseops-bahan-baku-${params.granularity}-${tag}.${ext}`;
   document.body.appendChild(link);
   link.click();
   link.remove();

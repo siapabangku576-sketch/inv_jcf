@@ -87,6 +87,7 @@ export type PermissionAction =
   | 'chat:use'
   | 'outlet:portal'
   | 'branches:monitor'
+  | 'branch_accounts:create'
   | 'master:manage_users'
   | 'master:edit_any_data'
   | 'master:full_reports';
@@ -121,6 +122,7 @@ export const ROLE_PERMISSIONS: Record<AppRole, readonly PermissionAction[]> = {
     'profile:edit',
     'chat:use',
     'branches:monitor',
+    'branch_accounts:create',
     'master:manage_users',
     'master:edit_any_data',
     'master:full_reports',
@@ -177,6 +179,7 @@ export const ROLE_PERMISSIONS: Record<AppRole, readonly PermissionAction[]> = {
     'users:manage',
     'settings:manage',
     'branches:monitor',
+    'branch_accounts:create',
     'profile:edit',
     'chat:use',
   ],
@@ -260,6 +263,7 @@ export const ROLE_MENU_ROUTES: Record<AppRole, readonly string[]> = {
     '/',
     '/orders',
     '/production',
+    '/raw-materials',
     '/inventory',
     '/shipments',
     '/branch-monitor',
@@ -274,6 +278,7 @@ export const ROLE_MENU_ROUTES: Record<AppRole, readonly string[]> = {
     '/',
     '/orders',
     '/production',
+    '/raw-materials',
     '/inventory',
     '/shipments',
     '/branch-monitor',
@@ -288,6 +293,7 @@ export const ROLE_MENU_ROUTES: Record<AppRole, readonly string[]> = {
     '/',
     '/orders',
     '/production',
+    '/raw-materials',
     '/inventory',
     '/shipments',
     '/outlets',
@@ -296,23 +302,26 @@ export const ROLE_MENU_ROUTES: Record<AppRole, readonly string[]> = {
     '/chat',
     '/profile',
   ],
-  production: ['/', '/orders', '/production', '/inventory', '/chat', '/profile'],
-  warehouse: ['/', '/orders', '/inventory', '/shipments', '/products', '/chat', '/profile'],
+  production: ['/', '/orders', '/production', '/raw-materials', '/inventory', '/chat', '/profile'],
+  warehouse: ['/', '/orders', '/raw-materials', '/inventory', '/shipments', '/products', '/chat', '/profile'],
   shipping: ['/', '/orders', '/shipments', '/outlets', '/chat', '/profile'],
   outlet: [
     '/outlet-portal',
     '/outlet-portal/receive',
     '/outlet-portal/request',
     '/outlet-portal/stock',
+    '/outlet-portal/opname',
     '/chat',
     '/profile',
   ],
-  viewer: ['/', '/orders', '/inventory', '/reports', '/chat', '/profile'],
+  viewer: ['/', '/orders', '/raw-materials', '/inventory', '/reports', '/chat', '/profile'],
 };
 
 export function canAccessMenuRoute(roles: readonly AppRole[], route: string): boolean {
   return roles.some((role) => ROLE_MENU_ROUTES[role]?.includes(route));
 }
+
+export type AccountApprovalStatus = 'pending' | 'approved' | 'rejected';
 
 export interface UserProfile {
   user_id: string;
@@ -326,6 +335,9 @@ export interface UserProfile {
   outlet_code?: string | null;
   outlet_name?: string | null;
   is_active: boolean;
+  approval_status?: AccountApprovalStatus;
+  requested_role?: AppRole | null;
+  rejection_reason?: string | null;
   roles: AppRole[];
   mfa_enabled: boolean;
   is_online?: boolean;
@@ -529,6 +541,9 @@ export interface ProductionBatch {
   updated_by_name?: string | null;
   items: ProductionBatchItem[];
   allocations: ProductionAllocation[];
+  material_usage_cost_idr?: number;
+  material_reject_cost_idr?: number;
+  material_warnings?: string[];
 }
 
 export interface ShipmentItem {
@@ -638,6 +653,10 @@ export interface AppSettings {
   allow_negative_stock: boolean;
   require_receiver_signature_on_print: boolean;
   business_timezone: string;
+  raw_material_categories: string[];
+  product_units: string[];
+  reject_reasons: string[];
+  outlet_areas: string[];
 }
 
 export interface PaginatedResponse<T> {
@@ -677,6 +696,29 @@ export interface DashboardOutletBar {
   fulfillment_pct: number;
 }
 
+export interface EditHistoryItem {
+  id: number;
+  edited_at: string;
+  editor_name: string;
+  editor_role: string;
+  action: string;
+  reason: string | null;
+  summary: string;
+}
+
+export interface ProductionPlanItem {
+  product_id: string;
+  sku: string | null;
+  product_name: string;
+  image_url?: string | null;
+  base_unit: string;
+  ordered_qty: number;
+  achieved_qty: number;
+  remaining_qty: number;
+  achievement_pct: number;
+  po_count: number;
+}
+
 export interface DashboardProductStockBar {
   product_id: string;
   product_name: string;
@@ -686,6 +728,45 @@ export interface DashboardProductStockBar {
   allocated_unshipped: number;
   minimum_stock: number;
   status: StockHealthStatus;
+}
+
+export type LossEventSource =
+  | 'production_reject'
+  | 'raw_material_so_loss'
+  | 'raw_material_waste'
+  | 'branch_loss'
+  | 'branch_waste'
+  | 'warehouse_loss';
+
+export interface DashboardLossEvent {
+  id: string;
+  event_date: string;
+  event_time_wib: string;
+  created_at: string;
+  source: LossEventSource;
+  source_label: string;
+  location: string;
+  ref_no: string;
+  item_name: string;
+  qty_lost: number;
+  unit: string;
+  hpp_unit_on_date_idr: number;
+  hpp_basis: string;
+  loss_value_idr: number;
+  reason: string | null;
+  pic_name: string;
+}
+
+export interface DashboardLossReport {
+  total_loss_idr: number;
+  total_events: number;
+  production_reject_loss_idr: number;
+  production_reject_count: number;
+  raw_material_loss_idr: number;
+  raw_material_loss_count: number;
+  branch_and_warehouse_loss_idr: number;
+  branch_and_warehouse_loss_count: number;
+  events: DashboardLossEvent[];
 }
 
 export interface DashboardSummary {
@@ -711,6 +792,9 @@ export interface DashboardSummary {
   daily_trend: DashboardDailyPoint[];
   outlet_bars: DashboardOutletBar[];
   product_stock_bars: DashboardProductStockBar[];
+  production_plan: ProductionPlanItem[];
+  ready_to_ship_orders: OrderWithProgress[];
+  loss_report?: DashboardLossReport;
 }
 
 // =========================================================================
@@ -774,7 +858,9 @@ export type RealtimeEntity =
   | 'users'
   | 'settings'
   | 'profile'
-  | 'outlet_inventory';
+  | 'outlet_inventory'
+  | 'raw_materials'
+  | 'couriers';
 
 export interface PresenceSnapshotItem {
   user_id: string;
@@ -784,52 +870,52 @@ export interface PresenceSnapshotItem {
 
 export type RealtimeEventPayload =
   | {
-      type: 'connected';
-      user_id: string;
-      presence: PresenceSnapshotItem[];
-      timestamp: string;
-    }
+    type: 'connected';
+    user_id: string;
+    presence: PresenceSnapshotItem[];
+    timestamp: string;
+  }
   | {
-      type: 'presence:update';
-      user_id: string;
-      is_online: boolean;
-      last_seen_at: string | null;
-    }
+    type: 'presence:update';
+    user_id: string;
+    is_online: boolean;
+    last_seen_at: string | null;
+  }
   | {
-      type: 'data:changed';
-      entity: RealtimeEntity;
-      action: string;
-      actor_user_id: string;
-      actor_name: string;
-      summary: string;
-      timestamp: string;
-    }
+    type: 'data:changed';
+    entity: RealtimeEntity;
+    action: string;
+    actor_user_id: string;
+    actor_name: string;
+    summary: string;
+    timestamp: string;
+  }
   | {
-      type: 'chat:message';
-      message: ChatMessage;
-    }
+    type: 'chat:message';
+    message: ChatMessage;
+  }
   | {
-      type: 'chat:typing';
-      from_user_id: string;
-      from_user_name: string;
-      to_user_id: string;
-      is_typing: boolean;
-    }
+    type: 'chat:typing';
+    from_user_id: string;
+    from_user_name: string;
+    to_user_id: string;
+    is_typing: boolean;
+  }
   | {
-      type: 'chat:status';
-      message_ids: string[];
-      status: ChatDeliveryStatus;
-      by_user_id: string;
-      peer_user_id: string;
-      timestamp: string;
-    }
+    type: 'chat:status';
+    message_ids: string[];
+    status: ChatDeliveryStatus;
+    by_user_id: string;
+    peer_user_id: string;
+    timestamp: string;
+  }
   | {
-      type: 'chat:reaction';
-      message_id: string;
-      reactions: ChatReaction[];
-      sender_id: string;
-      recipient_id: string;
-    };
+    type: 'chat:reaction';
+    message_id: string;
+    reactions: ChatReaction[];
+    sender_id: string;
+    recipient_id: string;
+  };
 
 // =========================================================================
 // MASTER COMPREHENSIVE REPORT TYPES
@@ -1011,6 +1097,8 @@ export type DatabaseExportDataset =
   | 'shipments'
   | 'branch_summary'
   | 'branch_movements'
+  | 'raw_materials'
+  | 'raw_material_usage'
   | 'products'
   | 'outlets'
   | 'users'
@@ -1096,6 +1184,20 @@ export const DATABASE_EXPORT_CATALOG: readonly DatabaseExportCatalogItem[] = [
     description: 'Seluruh akun (Master, Supervisor, Admin, Cabang) beserta jumlah transaksi & status online.',
   },
   {
+    id: 'raw_materials',
+    label: 'Saldo Stok & Valuasi Bahan Baku (Rp)',
+    sheetName: 'Stok_Bahan_Baku',
+    category: 'Gudang & Cabang',
+    description: 'Sisa stok per bahan baku, harga rata-rata (Rp/satuan), valuasi Rupiah, dan status batas aman.',
+  },
+  {
+    id: 'raw_material_usage',
+    label: 'Pemakaian & Biaya Bahan Baku Produksi (Rp)',
+    sheetName: 'Pemakaian_Bahan_Baku',
+    category: 'Operasional Pusat',
+    description: 'Rincian bahan baku yang dipakai tiap batch produksi / manual beserta nominal Rupiah & loss reject.',
+  },
+  {
     id: 'audit_logs',
     label: 'Histori Audit & Jejak Edit PIC',
     sheetName: 'Histori_Audit_PIC',
@@ -1114,4 +1216,238 @@ export interface ReportDownloadHistoryItem {
   date_from: string;
   date_to: string;
   format: string;
+}
+
+// =========================================================================
+// COURIER / PENGIRIM MASTER LIST (Dropdown di Surat Jalan, dikelola di Pengaturan)
+// =========================================================================
+export interface CourierSender {
+  id: string;
+  name: string;
+  phone: string | null;
+  vehicle: string | null;
+  notes: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+// =========================================================================
+// RAW MATERIALS, FIFO LOT COSTING (IDR), STOCK OPNAME, RECIPES (BOM) & MATRIX
+// =========================================================================
+export type RawMaterialUnit = 'gram' | 'ml' | 'pcs' | 'butir' | 'kg' | 'liter';
+export type RawMaterialHealthStatus = 'AMAN' | 'MENIPIS' | 'HABIS' | 'MINUS';
+export type RawMaterialUsageType =
+  | 'production_auto'
+  | 'production_adjusted'
+  | 'manual_out'
+  | 'waste'
+  | 'adjustment_in'
+  | 'so_loss'
+  | 'so_surplus';
+export type RawMaterialReportGranularity = 'daily' | 'weekly' | 'monthly';
+
+export interface RawMaterialFifoLot {
+  purchase_id: string;
+  purchase_no: string;
+  purchase_date: string;
+  supplier_name: string | null;
+  unit_cost_idr: number;
+  initial_qty: number;
+  remaining_qty: number;
+  remaining_value_idr: number;
+}
+
+export interface RawMaterial {
+  id: string;
+  code: string;
+  name: string;
+  category: string;
+  unit: RawMaterialUnit;
+  current_stock: number;
+  minimum_stock: number;
+  avg_unit_cost: number; // Effective FIFO valuation per 1 unit (or oldest active FIFO lot cost)
+  fifo_next_unit_cost?: number; // Unit cost of the oldest active FIFO layer that will be consumed next
+  stock_value_idr: number; // Exact sum of remaining FIFO lots in IDR
+  fifo_lots?: RawMaterialFifoLot[];
+  status: RawMaterialHealthStatus;
+  is_active: boolean;
+  created_by_name?: string;
+  updated_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RawMaterialPurchase {
+  id: string;
+  purchase_no: string;
+  raw_material_id: string;
+  raw_material_code: string;
+  raw_material_name: string;
+  unit: RawMaterialUnit;
+  purchase_date: string;
+  supplier_name: string | null;
+  qty: number;
+  remaining_qty?: number;
+  total_cost_idr: number;
+  unit_cost_idr: number;
+  avg_cost_after_idr: number;
+  notes: string | null;
+  pic_name: string;
+  created_by: string;
+  created_by_name: string;
+  created_at: string;
+}
+
+export interface ProductRecipeItem {
+  id: string;
+  product_id: string;
+  product_name?: string;
+  raw_material_id: string;
+  raw_material_code?: string;
+  raw_material_name?: string;
+  unit?: RawMaterialUnit;
+  qty_per_unit: number;
+  avg_unit_cost?: number;
+  cost_per_unit_idr?: number;
+  current_stock?: number;
+}
+
+export interface ProductRecipeSummary {
+  product_id: string;
+  sku: string | null;
+  product_name: string;
+  category: string;
+  base_unit: string;
+  image_url?: string | null;
+  items: ProductRecipeItem[];
+  hpp_per_unit_idr: number;
+}
+
+export interface RawMaterialUsage {
+  id: string;
+  usage_date: string;
+  usage_type: RawMaterialUsageType;
+  production_batch_id: string | null;
+  batch_no: string | null;
+  product_id: string | null;
+  product_name: string | null;
+  raw_material_id: string;
+  raw_material_code: string;
+  raw_material_name: string;
+  unit: RawMaterialUnit;
+  qty_used: number; // positive = consumed/out/so_loss, negative = adjustment_in/so_surplus
+  good_qty_share: number;
+  reject_qty_share: number;
+  unit_cost_idr: number;
+  total_cost_idr: number;
+  reject_cost_idr: number;
+  so_variance_idr?: number; // negative = loss/shrinkage, positive = surplus
+  so_system_qty?: number | null;
+  so_physical_qty?: number | null;
+  fifo_breakdown?: string | null;
+  notes: string | null;
+  created_by: string;
+  created_by_name: string;
+  created_at: string;
+}
+
+export interface RawMaterialTimelineMaterialRow {
+  raw_material_id: string;
+  raw_material_code: string;
+  raw_material_name: string;
+  unit: RawMaterialUnit;
+  qty_used: number;
+  cost_idr: number;
+  reject_cost_idr: number;
+}
+
+export interface RawMaterialTimelineBucket {
+  key: string;
+  label: string;
+  date_from: string;
+  date_to: string;
+  batch_count: number;
+  purchase_idr: number;
+  usage_cost_idr: number;
+  reject_cost_idr: number;
+  so_variance_idr: number;
+  materials: RawMaterialTimelineMaterialRow[];
+}
+
+export interface RawMaterialPeriodSummaryRow {
+  raw_material_id: string;
+  code: string;
+  name: string;
+  category: string;
+  unit: RawMaterialUnit;
+  avg_unit_cost: number;
+  fifo_next_unit_cost: number;
+  purchased_qty: number;
+  purchased_idr: number;
+  used_qty: number;
+  used_idr: number;
+  reject_idr: number;
+  so_diff_qty: number;
+  so_variance_idr: number;
+  remaining_stock: number;
+  remaining_value_idr: number;
+  minimum_stock: number;
+  status: RawMaterialHealthStatus;
+}
+
+export interface RawMaterialMatrixColumn {
+  key: string;
+  label: string;
+  short_label: string;
+  day_num?: number;
+  weekday_short?: string;
+  has_activity?: boolean;
+}
+
+export interface RawMaterialMatrixCell {
+  qty: number;
+  cost_idr: number;
+}
+
+export interface RawMaterialMatrixRow {
+  raw_material_id: string;
+  code: string;
+  name: string;
+  unit: RawMaterialUnit;
+  cells: Record<string, RawMaterialMatrixCell>;
+  total_qty: number;
+  total_cost_idr: number;
+  so_variance_idr: number;
+  remaining_stock: number;
+  remaining_value_idr: number;
+  status: RawMaterialHealthStatus;
+}
+
+export interface RawMaterialReportResponse {
+  costing_method: 'FIFO';
+  date_from: string;
+  date_to: string;
+  month: string | null;
+  day_count: number;
+  active_column_count: number;
+  granularity: RawMaterialReportGranularity;
+  kpis: {
+    total_materials: number;
+    low_or_minus_count: number;
+    total_stock_value_idr: number;
+    period_purchase_idr: number;
+    period_usage_idr: number;
+    period_reject_cost_idr: number;
+    period_so_variance_idr: number;
+  };
+  materials_summary: RawMaterialPeriodSummaryRow[];
+  matrix: {
+    columns: RawMaterialMatrixColumn[];
+    rows: RawMaterialMatrixRow[];
+    col_totals: Record<string, number>;
+  };
+  timeline: RawMaterialTimelineBucket[];
+  purchases: RawMaterialPurchase[];
+  usages: RawMaterialUsage[];
 }

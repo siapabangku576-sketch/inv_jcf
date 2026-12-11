@@ -9,7 +9,10 @@ import type {
   ChatContact,
   ChatMessage,
   ChatMessageType,
+  CourierSender,
   DashboardDailyPoint,
+  DashboardLossEvent,
+  DashboardLossReport,
   DashboardOutletBar,
   DashboardProductStockBar,
   DashboardSummary,
@@ -32,9 +35,23 @@ import type {
   PaginatedResponse,
   Product,
   ProductCategory,
+  ProductRecipeItem,
+  ProductRecipeSummary,
   ProductionAllocation,
   ProductionBatch,
   ProductionBatchItem,
+  RawMaterial,
+  RawMaterialFifoLot,
+  RawMaterialMatrixCell,
+  RawMaterialMatrixColumn,
+  RawMaterialMatrixRow,
+  RawMaterialPeriodSummaryRow,
+  RawMaterialPurchase,
+  RawMaterialReportGranularity,
+  RawMaterialReportResponse,
+  RawMaterialTimelineBucket,
+  RawMaterialUnit,
+  RawMaterialUsage,
   RecentActivityItem,
   Shipment,
   ShipmentItem,
@@ -51,17 +68,23 @@ import {
   PRIMARY_ROLES,
   ROLE_LABELS,
   type DatabaseExportDataset,
+  type EditHistoryItem,
+  type ProductionPlanItem,
   type ReportDownloadHistoryItem,
 } from '@shared/types.ts';
 import {
   computeOrderStatus,
+  computeRawMaterialStatus,
   computeStockStatus,
   formatDocumentNumber,
+  formatIdr,
+  formatJakartaDate,
   formatJakartaDateTime,
   getJakartaDateParts,
   parseIsoDateParts,
   roundQty,
 } from '@shared/utils.ts';
+import { DEFAULT_APP_SETTINGS } from '@shared/defaults.ts';
 import { hashPassword, verifyPassword, type AuthenticatedContext } from './auth.ts';
 import type { ExportSheet, ExportWorkbookMeta } from './exportBuilder.ts';
 
@@ -207,13 +230,11 @@ export class CheeseOpsStore {
   private users = new Map<string, InternalUser>();
   private revokedTokens = new Set<string>();
   private settings: AppSettings = {
-    company_name: 'Jakarta Cheese Factory',
-    po_pattern: 'PO/{KODE_OUTLET}/{NNN}/{ROMAWI_BULAN}/{TAHUN}',
-    sj_pattern: 'SJ/{NNNN}/{ROMAWI_BULAN}/{TAHUN}',
-    adjustment_approval_threshold: 50,
-    allow_negative_stock: false,
-    require_receiver_signature_on_print: true,
-    business_timezone: 'Asia/Jakarta',
+    ...DEFAULT_APP_SETTINGS,
+    raw_material_categories: [...(DEFAULT_APP_SETTINGS.raw_material_categories ?? [])],
+    product_units: [...(DEFAULT_APP_SETTINGS.product_units ?? [])],
+    reject_reasons: [...(DEFAULT_APP_SETTINGS.reject_reasons ?? [])],
+    outlet_areas: [...(DEFAULT_APP_SETTINGS.outlet_areas ?? [])],
   };
 
   private outlets = new Map<string, Outlet>();
@@ -243,25 +264,63 @@ export class CheeseOpsStore {
   private readonly chatMessages: ChatMessage[] = [];
   private readonly chatFiles = new Map<string, StoredChatFile>();
 
+  // Master Pengirim / Kurir & Raw Materials + BOM Recipes + Costing Ledger
+  private couriers = new Map<string, CourierSender>();
+  private rawMaterials = new Map<
+    string,
+    {
+      id: string;
+      code: string;
+      name: string;
+      category: string;
+      unit: RawMaterialUnit;
+      current_stock: number;
+      minimum_stock: number;
+      avg_unit_cost: number;
+      is_active: boolean;
+      created_by: string;
+      updated_by?: string | null;
+      created_at: string;
+      updated_at: string;
+    }
+  >();
+  private rawMaterialPurchases: RawMaterialPurchase[] = [];
+  private productRecipes = new Map<string, Array<{ id: string; raw_material_id: string; qty_per_unit: number }>>();
+  private rawMaterialUsages: RawMaterialUsage[] = [];
+  private rawMaterialFifoLots = new Map<string, RawMaterialFifoLot[]>();
+  private rawMaterialStockValue = new Map<string, number>();
+  private rawMaterialFifoNextCost = new Map<string, number>();
+
   private idempotency = new Map<string, IdempotencyEntry>();
+  private passwordResets = new Map<
+    string,
+    { user_id: string; email: string; code: string; expires_at: number; attempts: number }
+  >();
   private readonly uploadsDir: string | null;
 
-  constructor(options?: { uploadsDir?: string }) {
+  constructor(options?: { uploadsDir?: string; seedDemoData?: boolean }) {
     this.uploadsDir = options?.uploadsDir ?? null;
     if (this.uploadsDir) {
       fs.mkdirSync(this.uploadsDir, { recursive: true });
     }
-    this.seedSyntheticData();
+    const shouldSeed = options?.seedDemoData ?? process.env.SEED_DEMO_DATA !== 'false';
+    if (shouldSeed) {
+      this.seedSyntheticData();
+    }
   }
 
   // =========================================================================
   // AUTHENTICATION & USER LOOKUP
   // =========================================================================
-  authenticate(email: string, password: string): UserProfile | null {
-    const normalized = email.trim().toLowerCase();
+  authenticate(identifier: string, password: string): UserProfile | null {
+    const normalized = identifier.trim().toLowerCase();
     for (const user of this.users.values()) {
-      if (user.email.toLowerCase() === normalized) {
-        if (!user.is_active) return null;
+      const emailLower = user.email.toLowerCase();
+      const usernamePart = emailLower.split('@')[0];
+      if (emailLower === normalized || usernamePart === normalized) {
+        if (!user.is_active || user.approval_status === 'pending' || user.approval_status === 'rejected') {
+          return null;
+        }
         if (verifyPassword(password, user.password_salt, user.password_hash)) {
           return this.toPublicUser(user);
         }
@@ -269,6 +328,444 @@ export class CheeseOpsStore {
       }
     }
     return null;
+  }
+
+  checkBlockedLoginStatus(identifier: string, password: string): 'pending' | 'rejected' | 'inactive' | null {
+    const normalized = identifier.trim().toLowerCase();
+    for (const user of this.users.values()) {
+      const emailLower = user.email.toLowerCase();
+      const usernamePart = emailLower.split('@')[0];
+      if (emailLower === normalized || usernamePart === normalized) {
+        if (!verifyPassword(password, user.password_salt, user.password_hash)) return null;
+        if (user.approval_status === 'pending') return 'pending';
+        if (user.approval_status === 'rejected') return 'rejected';
+        if (!user.is_active) return 'inactive';
+        return null;
+      }
+    }
+    return null;
+  }
+
+  requestPasswordReset(identifier: string): {
+    user_id: string;
+    email: string;
+    full_name: string;
+    code: string;
+    expires_in_minutes: number;
+  } {
+    const normalized = identifier.trim().toLowerCase();
+    if (!normalized) {
+      throw new DomainError(400, 'EMAIL_REQUIRED', 'Email yang terdaftar wajib diisi');
+    }
+
+    let matched: InternalUser | null = null;
+    for (const user of this.users.values()) {
+      const emailLower = user.email.toLowerCase();
+      const usernamePart = emailLower.split('@')[0];
+      if (emailLower === normalized || usernamePart === normalized) {
+        matched = user;
+        break;
+      }
+    }
+
+    if (!matched) {
+      throw new DomainError(
+        404,
+        'EMAIL_NOT_FOUND',
+        'Email tidak terdaftar di sistem CheeseOps. Periksa kembali penulisan email Anda.'
+      );
+    }
+
+    if (matched.approval_status === 'pending') {
+      throw new DomainError(
+        403,
+        'ACCOUNT_PENDING',
+        'Akun Anda masih menunggu persetujuan Master / Supervisor sehingga belum dapat mereset kata sandi.'
+      );
+    }
+
+    if (matched.approval_status === 'rejected' || !matched.is_active) {
+      throw new DomainError(
+        403,
+        'ACCOUNT_INACTIVE',
+        'Akun ini berstatus nonaktif. Silakan hubungi Master perusahaan.'
+      );
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const expiresInMinutes = 15;
+    const emailKey = matched.email.toLowerCase();
+    this.passwordResets.set(emailKey, {
+      user_id: matched.user_id,
+      email: matched.email,
+      code,
+      expires_at: Date.now() + expiresInMinutes * 60 * 1000,
+      attempts: 0,
+    });
+
+    this.appendAudit(
+      {
+        userId: matched.user_id,
+        email: matched.email,
+        fullName: matched.full_name,
+        roles: matched.roles,
+        requestId: crypto.randomUUID(),
+        ipHash: 'self-service',
+        userAgent: 'password-reset',
+      },
+      'PASSWORD_RESET_REQUESTED',
+      'users',
+      matched.user_id,
+      null,
+      { email: matched.email, expires_in_minutes: expiresInMinutes },
+      'Permintaan kode verifikasi lupa kata sandi'
+    );
+
+    return {
+      user_id: matched.user_id,
+      email: matched.email,
+      full_name: matched.full_name,
+      code,
+      expires_in_minutes: expiresInMinutes,
+    };
+  }
+
+  async completePasswordReset(input: {
+    email: string;
+    code: string;
+    new_password: string;
+  }): Promise<{ user_id: string; email: string; full_name: string }> {
+    return this.locks.withLocks(['users:roles'], () => {
+      const emailKey = input.email.trim().toLowerCase();
+      const codeClean = input.code.trim();
+      const newPassword = input.new_password;
+
+      if (!emailKey) {
+        throw new DomainError(400, 'EMAIL_REQUIRED', 'Email wajib diisi');
+      }
+      if (!/^\d{6}$/.test(codeClean)) {
+        throw new DomainError(400, 'INVALID_CODE_FORMAT', 'Kode verifikasi harus 6 digit angka');
+      }
+      if (newPassword.length < 8) {
+        throw new DomainError(400, 'WEAK_PASSWORD', 'Kata sandi baru minimal 8 karakter');
+      }
+
+      const entry = this.passwordResets.get(emailKey);
+      if (!entry) {
+        throw new DomainError(
+          400,
+          'RESET_NOT_FOUND',
+          'Belum ada kode verifikasi aktif untuk email ini. Minta kode verifikasi terlebih dahulu.'
+        );
+      }
+
+      if (Date.now() > entry.expires_at) {
+        this.passwordResets.delete(emailKey);
+        throw new DomainError(
+          400,
+          'RESET_EXPIRED',
+          'Kode verifikasi sudah kedaluwarsa. Silakan minta kode baru.'
+        );
+      }
+
+      if (entry.attempts >= 5) {
+        this.passwordResets.delete(emailKey);
+        throw new DomainError(
+          429,
+          'TOO_MANY_ATTEMPTS',
+          'Terlalu banyak percobaan salah. Silakan minta kode verifikasi baru.'
+        );
+      }
+
+      if (entry.code !== codeClean) {
+        entry.attempts += 1;
+        throw new DomainError(
+          400,
+          'INVALID_CODE',
+          `Kode verifikasi tidak cocok. Sisa percobaan: ${Math.max(5 - entry.attempts, 0)}x.`
+        );
+      }
+
+      const user = this.users.get(entry.user_id);
+      if (!user || !user.is_active) {
+        this.passwordResets.delete(emailKey);
+        throw new DomainError(404, 'USER_NOT_FOUND', 'Akun tidak ditemukan atau tidak aktif');
+      }
+
+      const newSalt = crypto.randomBytes(12).toString('hex');
+      user.password_salt = newSalt;
+      user.password_hash = hashPassword(newPassword, newSalt);
+      user.updated_at = new Date().toISOString();
+      this.passwordResets.delete(emailKey);
+
+      this.appendAudit(
+        {
+          userId: user.user_id,
+          email: user.email,
+          fullName: user.full_name,
+          roles: user.roles,
+          requestId: crypto.randomUUID(),
+          ipHash: 'self-service',
+          userAgent: 'password-reset',
+        },
+        'PASSWORD_RESET_COMPLETED',
+        'users',
+        user.user_id,
+        null,
+        { email: user.email },
+        'Reset kata sandi mandiri melalui kode verifikasi'
+      );
+
+      return {
+        user_id: user.user_id,
+        email: user.email,
+        full_name: user.full_name,
+      };
+    });
+  }
+
+  listPublicOutlets(): Array<{ id: string; code: string; name: string; area: string | null }> {
+    return Array.from(this.outlets.values())
+      .filter((o) => o.is_active)
+      .sort((a, b) => a.code.localeCompare(b.code))
+      .map((o) => ({ id: o.id, code: o.code, name: o.name, area: o.area }));
+  }
+
+  async registerAccount(input: {
+    user_id?: string;
+    email: string;
+    full_name: string;
+    password: string;
+    role: 'supervisor' | 'admin' | 'outlet';
+    outlet_id?: string | null;
+    phone?: string | null;
+    department?: string | null;
+  }): Promise<UserProfile> {
+    return this.locks.withLocks(['users:roles'], () => {
+      const normalizedEmail = input.email.trim().toLowerCase();
+      for (const existing of this.users.values()) {
+        if (existing.email.toLowerCase() === normalizedEmail) {
+          if (existing.approval_status === 'pending') {
+            throw new DomainError(
+              409,
+              'PENDING_APPROVAL_EXISTS',
+              'Email ini sudah terdaftar dan masih menunggu persetujuan Master / Supervisor.'
+            );
+          }
+          throw new DomainError(409, 'EMAIL_EXISTS', `Email '${normalizedEmail}' sudah terdaftar di sistem.`);
+        }
+      }
+      const outletId = input.role === 'outlet' ? (input.outlet_id ?? null) : null;
+      if (input.role === 'outlet') {
+        const targetOutlet = outletId ? this.outlets.get(outletId) : undefined;
+        if (!targetOutlet || !targetOutlet.is_active) {
+          throw new DomainError(400, 'OUTLET_REQUIRED', 'Pengajuan akun Cabang / Toko wajib memilih cabang daerah yang aktif');
+        }
+      }
+      const outletInfo = outletId ? this.outlets.get(outletId) : undefined;
+      const userId = input.user_id || crypto.randomUUID();
+      const salt = crypto.randomBytes(12).toString('hex');
+      const now = new Date().toISOString();
+      const created: InternalUser = {
+        user_id: userId,
+        email: normalizedEmail,
+        full_name: input.full_name.trim(),
+        phone: input.phone?.trim() || null,
+        department:
+          input.department?.trim() ||
+          (input.role === 'outlet' && outletInfo
+            ? `Toko Daerah · ${outletInfo.area || outletInfo.name}`
+            : input.role === 'supervisor'
+              ? 'Supervisi & QC'
+              : 'Admin Operasional'),
+        bio: null,
+        avatar_url: null,
+        outlet_id: outletId,
+        is_active: false,
+        approval_status: 'pending',
+        requested_role: input.role,
+        rejection_reason: null,
+        roles: [input.role],
+        mfa_enabled: false,
+        last_seen_at: null,
+        password_salt: salt,
+        password_hash: hashPassword(input.password, salt),
+        created_at: now,
+        updated_at: now,
+      };
+      this.users.set(userId, created);
+      return this.toPublicUser(created);
+    });
+  }
+
+  listPendingRegistrations(ctx: AuthenticatedContext): UserProfile[] {
+    this.requirePerm(ctx, 'users:manage');
+    return Array.from(this.users.values())
+      .filter((u) => u.approval_status === 'pending')
+      .map((u) => this.toPublicUser(u))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
+  async approveRegistration(
+    ctx: AuthenticatedContext,
+    targetUserId: string,
+    input: { role?: AppRole; outlet_id?: string | null }
+  ): Promise<UserProfile> {
+    this.requirePerm(ctx, 'users:manage');
+    const isMasterActor = hasPermission(ctx.roles, 'master:manage_users');
+    return this.locks.withLocks(['users:roles', `user:${targetUserId}`], () => {
+      const target = this.users.get(targetUserId);
+      if (!target) throw new DomainError(404, 'USER_NOT_FOUND', 'Pengajuan akun tidak ditemukan');
+      if (target.approval_status !== 'pending') {
+        throw new DomainError(409, 'NOT_PENDING', 'Akun ini tidak dalam status menunggu persetujuan');
+      }
+
+      const finalRole: AppRole = input.role ?? target.requested_role ?? target.roles[0] ?? 'outlet';
+      if (!isMasterActor && finalRole !== 'outlet') {
+        throw new DomainError(
+          403,
+          'FORBIDDEN_ROLE_ESCALATION',
+          'Supervisor hanya dapat menyetujui pengajuan akun untuk kelas Cabang / Toko'
+        );
+      }
+
+      const finalOutletId =
+        finalRole === 'outlet'
+          ? (input.outlet_id !== undefined ? input.outlet_id : target.outlet_id)
+          : null;
+
+      if (finalRole === 'outlet') {
+        const out = finalOutletId ? this.outlets.get(finalOutletId) : undefined;
+        if (!out || !out.is_active) {
+          throw new DomainError(400, 'OUTLET_REQUIRED', 'Pilih cabang daerah aktif sebelum menyetujui akun Cabang / Toko');
+        }
+        target.department = `Toko Daerah · ${out.area || out.name}`;
+      }
+
+      const before = { approval_status: target.approval_status, is_active: target.is_active, roles: [...target.roles], outlet_id: target.outlet_id };
+      target.roles = [finalRole];
+      target.outlet_id = finalOutletId;
+      target.is_active = true;
+      target.approval_status = 'approved';
+      target.rejection_reason = null;
+      target.updated_at = new Date().toISOString();
+
+      this.appendAudit(
+        ctx,
+        'approve_user_registration',
+        'profiles',
+        targetUserId,
+        before,
+        { approval_status: 'approved', is_active: true, roles: target.roles, outlet_id: target.outlet_id },
+        `Pengajuan akun disetujui oleh ${ctx.fullName} sebagai ${ROLE_LABELS[finalRole]}`
+      );
+      return this.toPublicUser(target);
+    });
+  }
+
+  async rejectRegistration(
+    ctx: AuthenticatedContext,
+    targetUserId: string,
+    reason?: string
+  ): Promise<UserProfile> {
+    this.requirePerm(ctx, 'users:manage');
+    const isMasterActor = hasPermission(ctx.roles, 'master:manage_users');
+    return this.locks.withLocks(['users:roles', `user:${targetUserId}`], () => {
+      const target = this.users.get(targetUserId);
+      if (!target) throw new DomainError(404, 'USER_NOT_FOUND', 'Pengajuan akun tidak ditemukan');
+      if (target.approval_status !== 'pending') {
+        throw new DomainError(409, 'NOT_PENDING', 'Akun ini tidak dalam status menunggu persetujuan');
+      }
+      if (!isMasterActor && target.requested_role !== 'outlet' && !target.roles.includes('outlet')) {
+        throw new DomainError(
+          403,
+          'FORBIDDEN_ROLE_ESCALATION',
+          'Supervisor hanya dapat meninjau pengajuan akun kelas Cabang / Toko'
+        );
+      }
+
+      target.is_active = false;
+      target.approval_status = 'rejected';
+      target.rejection_reason = reason?.trim() || 'Pengajuan ditolak oleh manajemen';
+      target.updated_at = new Date().toISOString();
+
+      this.appendAudit(
+        ctx,
+        'reject_user_registration',
+        'profiles',
+        targetUserId,
+        { approval_status: 'pending' },
+        { approval_status: 'rejected', rejection_reason: target.rejection_reason },
+        target.rejection_reason
+      );
+      return this.toPublicUser(target);
+    });
+  }
+
+  getActiveUserByEmail(email: string): UserProfile | null {
+    const normalized = email.trim().toLowerCase();
+    for (const user of this.users.values()) {
+      if (user.email.toLowerCase() === normalized && user.is_active) {
+        return this.toPublicUser(user);
+      }
+    }
+    return null;
+  }
+
+  upsertUserFromSupabaseAuth(input: {
+    user_id: string;
+    email: string;
+    full_name: string;
+    roles: AppRole[];
+    outlet_id?: string | null;
+    phone?: string | null;
+    department?: string | null;
+    bio?: string | null;
+    avatar_url?: string | null;
+    is_active?: boolean;
+  }): UserProfile {
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const existingByEmail = Array.from(this.users.values()).find(
+      (u) => u.email.toLowerCase() === normalizedEmail
+    );
+    const existing = this.users.get(input.user_id) ?? existingByEmail;
+    const now = new Date().toISOString();
+    const validRoles = input.roles.length > 0 ? Array.from(new Set(input.roles)) : (['admin'] as AppRole[]);
+
+    if (existing) {
+      existing.full_name = input.full_name.trim() || existing.full_name;
+      existing.roles = validRoles;
+      if (input.outlet_id !== undefined) existing.outlet_id = input.outlet_id;
+      if (input.phone !== undefined) existing.phone = input.phone;
+      if (input.department !== undefined) existing.department = input.department;
+      if (input.bio !== undefined) existing.bio = input.bio;
+      if (input.avatar_url !== undefined) existing.avatar_url = input.avatar_url;
+      if (input.is_active !== undefined) existing.is_active = input.is_active;
+      existing.updated_at = now;
+      return this.toPublicUser(existing);
+    }
+
+    const salt = crypto.randomBytes(12).toString('hex');
+    const created: InternalUser = {
+      user_id: input.user_id,
+      email: normalizedEmail,
+      full_name: input.full_name.trim() || normalizedEmail.split('@')[0],
+      phone: input.phone ?? null,
+      department: input.department ?? null,
+      bio: input.bio ?? null,
+      avatar_url: input.avatar_url ?? null,
+      outlet_id: input.outlet_id ?? null,
+      is_active: input.is_active ?? true,
+      roles: validRoles,
+      mfa_enabled: validRoles.includes('master') || validRoles.includes('admin'),
+      last_seen_at: now,
+      password_salt: salt,
+      password_hash: hashPassword(crypto.randomBytes(24).toString('hex'), salt),
+      created_at: now,
+      updated_at: now,
+    };
+    this.users.set(created.user_id, created);
+    return this.toPublicUser(created);
   }
 
   getActiveUserById(userId: string): UserProfile | null {
@@ -321,6 +818,7 @@ export class CheeseOpsStore {
     getLastSeenFn?: (uid: string) => string | null
   ): UserDirectoryItem[] {
     return Array.from(this.users.values())
+      .filter((u) => u.approval_status !== 'pending' && u.approval_status !== 'rejected')
       .map((u) => {
         const outlet = u.outlet_id ? this.outlets.get(u.outlet_id) : undefined;
         return {
@@ -355,15 +853,28 @@ export class CheeseOpsStore {
 
   listUsersPaginated(
     ctx: AuthenticatedContext,
-    params: { search?: string; role?: AppRole | ''; page?: number; pageSize?: number },
+    params: {
+      search?: string;
+      role?: AppRole | '';
+      group?: 'all' | 'central' | 'branch';
+      page?: number;
+      pageSize?: number;
+    },
     isOnlineFn?: (uid: string) => boolean,
     getLastSeenFn?: (uid: string) => string | null
   ): PaginatedResponse<UserProfile> {
     this.requirePerm(ctx, 'users:manage');
     const q = (params.search ?? '').trim().toLowerCase();
-    let list = Array.from(this.users.values()).map((u) =>
-      this.toPublicUser(u, isOnlineFn?.(u.user_id), getLastSeenFn?.(u.user_id))
-    );
+    let list = Array.from(this.users.values())
+      .filter((u) => u.approval_status !== 'pending' && u.approval_status !== 'rejected')
+      .map((u) =>
+        this.toPublicUser(u, isOnlineFn?.(u.user_id), getLastSeenFn?.(u.user_id))
+      );
+    if (params.group === 'central') {
+      list = list.filter((u) => !u.roles.includes('outlet'));
+    } else if (params.group === 'branch') {
+      list = list.filter((u) => u.roles.includes('outlet'));
+    }
     if (params.role) {
       list = list.filter((u) => u.roles.includes(params.role as AppRole));
     }
@@ -372,14 +883,28 @@ export class CheeseOpsStore {
         (u) =>
           u.full_name.toLowerCase().includes(q) ||
           u.email.toLowerCase().includes(q) ||
-          (u.department ?? '').toLowerCase().includes(q)
+          (u.department ?? '').toLowerCase().includes(q) ||
+          (u.outlet_code ?? '').toLowerCase().includes(q) ||
+          (u.outlet_name ?? '').toLowerCase().includes(q)
       );
     }
-    // Sort master first, then alphabetically
+    // Sort cleanly by role hierarchy: Master -> Supervisor -> Admin -> Other Central -> Cabang/Toko (by outlet code)
+    const roleRank = (u: UserProfile): number => {
+      if (u.roles.includes('master')) return 0;
+      if (u.roles.includes('supervisor')) return 1;
+      if (u.roles.includes('admin')) return 2;
+      if (!u.roles.includes('outlet')) return 3;
+      return 4;
+    };
     list.sort((a, b) => {
-      const aMaster = a.roles.includes('master') ? 0 : 1;
-      const bMaster = b.roles.includes('master') ? 0 : 1;
-      if (aMaster !== bMaster) return aMaster - bMaster;
+      const ra = roleRank(a);
+      const rb = roleRank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 4) {
+        const oa = a.outlet_code ?? '';
+        const ob = b.outlet_code ?? '';
+        if (oa !== ob) return oa.localeCompare(ob);
+      }
       return a.full_name.localeCompare(b.full_name);
     });
     return this.paginate(list, params.page, params.pageSize);
@@ -471,24 +996,44 @@ export class CheeseOpsStore {
       is_active?: boolean;
     }
   ): Promise<UserProfile> {
-    this.requirePerm(ctx, 'master:manage_users');
+    const isMasterActor = hasPermission(ctx.roles, 'master:manage_users');
+    const canCreateBranchOnly = hasPermission(ctx.roles, 'branch_accounts:create');
+    if (!isMasterActor && !canCreateBranchOnly) {
+      throw new DomainError(403, 'FORBIDDEN', 'Anda tidak memiliki izin menambahkan akun pengguna');
+    }
     return this.locks.withLocks(['users:roles'], () => {
+      const uniqueRoles = Array.from(new Set(input.roles));
+      if (!isMasterActor) {
+        // Supervisor is strictly scoped to creating regional Branch / Store ('outlet') accounts
+        const onlyOutlet = uniqueRoles.length === 1 && uniqueRoles[0] === 'outlet';
+        if (!onlyOutlet) {
+          throw new DomainError(
+            403,
+            'FORBIDDEN_ROLE_ESCALATION',
+            'Supervisor hanya dapat membuat akun untuk kelas Cabang / Toko'
+          );
+        }
+      }
       const normalizedEmail = input.email.trim().toLowerCase();
       for (const existing of this.users.values()) {
         if (existing.email.toLowerCase() === normalizedEmail) {
           throw new DomainError(409, 'EMAIL_EXISTS', `Email '${normalizedEmail}' sudah terdaftar di sistem`);
         }
       }
-      const uniqueRoles = Array.from(new Set(input.roles));
       const outletId = input.outlet_id ?? null;
       if (uniqueRoles.includes('outlet')) {
-        if (!outletId || !this.outlets.has(outletId)) {
-          throw new DomainError(400, 'OUTLET_REQUIRED', 'Akun dengan role Cabang/Toko wajib memilih outlet/daerah');
+        const targetOutlet = outletId ? this.outlets.get(outletId) : undefined;
+        if (!targetOutlet) {
+          throw new DomainError(400, 'OUTLET_REQUIRED', 'Akun dengan role Cabang/Toko wajib memilih cabang/daerah');
+        }
+        if (!targetOutlet.is_active) {
+          throw new DomainError(400, 'OUTLET_INACTIVE', 'Cabang/outlet yang dipilih sedang nonaktif');
         }
       } else if (outletId && !this.outlets.has(outletId)) {
         throw new DomainError(400, 'OUTLET_NOT_FOUND', 'Outlet tidak ditemukan');
       }
 
+      const outletInfo = outletId ? this.outlets.get(outletId) : undefined;
       const userId = crypto.randomUUID();
       const salt = crypto.randomBytes(12).toString('hex');
       const now = new Date().toISOString();
@@ -497,7 +1042,11 @@ export class CheeseOpsStore {
         email: normalizedEmail,
         full_name: input.full_name.trim(),
         phone: input.phone?.trim() || null,
-        department: input.department?.trim() || null,
+        department:
+          input.department?.trim() ||
+          (uniqueRoles.includes('outlet') && outletInfo
+            ? `Toko Daerah · ${outletInfo.area || outletInfo.name}`
+            : null),
         bio: input.bio?.trim() || null,
         avatar_url: null,
         outlet_id: outletId,
@@ -513,12 +1062,12 @@ export class CheeseOpsStore {
       this.users.set(userId, created);
       this.appendAudit(
         ctx,
-        'master_create_user',
+        isMasterActor ? 'master_create_user' : 'supervisor_create_branch_user',
         'profiles',
         userId,
         null,
         { email: created.email, full_name: created.full_name, roles: created.roles, outlet_id: created.outlet_id, is_active: created.is_active },
-        'Pembuatan akun baru oleh Master'
+        isMasterActor ? 'Pembuatan akun baru oleh Master' : `Pembukaan akun cabang ${outletInfo?.code ?? ''} oleh Supervisor`
       );
       return this.toPublicUser(created);
     });
@@ -819,6 +1368,34 @@ export class CheeseOpsStore {
           : {}),
         ...(patch.require_receiver_signature_on_print !== undefined
           ? { require_receiver_signature_on_print: patch.require_receiver_signature_on_print }
+          : {}),
+        ...(patch.raw_material_categories !== undefined
+          ? {
+              raw_material_categories: Array.from(
+                new Set(patch.raw_material_categories.map((x) => x.trim()).filter(Boolean))
+              ),
+            }
+          : {}),
+        ...(patch.product_units !== undefined
+          ? {
+              product_units: Array.from(
+                new Set(patch.product_units.map((x) => x.trim()).filter(Boolean))
+              ),
+            }
+          : {}),
+        ...(patch.reject_reasons !== undefined
+          ? {
+              reject_reasons: Array.from(
+                new Set(patch.reject_reasons.map((x) => x.trim()).filter(Boolean))
+              ),
+            }
+          : {}),
+        ...(patch.outlet_areas !== undefined
+          ? {
+              outlet_areas: Array.from(
+                new Set(patch.outlet_areas.map((x) => x.trim()).filter(Boolean))
+              ),
+            }
           : {}),
       };
       this.appendAudit(ctx, 'update_app_settings', 'app_settings', '1', before as unknown as Record<string, unknown>, this.settings as unknown as Record<string, unknown>, 'Pembaruan pengaturan sistem');
@@ -1394,6 +1971,7 @@ export class CheeseOpsStore {
       search?: string;
       outletId?: string;
       status?: OrderOperationalStatus | '';
+      view?: 'active' | 'archived' | 'cancelled' | 'all';
       createdBy?: string;
       dateFrom?: string;
       dateTo?: string;
@@ -1404,6 +1982,14 @@ export class CheeseOpsStore {
     this.requirePerm(ctx, 'orders:read');
     const q = (params.search ?? '').trim().toLowerCase();
     let list = Array.from(this.orders.values()).map((o) => this.buildOrderWithProgress(o));
+
+    if (params.view === 'active') {
+      list = list.filter((o) => o.status !== 'Terkirim' && o.status !== 'Dibatalkan');
+    } else if (params.view === 'archived') {
+      list = list.filter((o) => o.status === 'Terkirim');
+    } else if (params.view === 'cancelled') {
+      list = list.filter((o) => o.status === 'Dibatalkan');
+    }
 
     if (params.outletId) list = list.filter((o) => o.outlet_id === params.outletId);
     if (params.status) list = list.filter((o) => o.status === params.status);
@@ -1674,11 +2260,23 @@ export class CheeseOpsStore {
         );
       }
 
+      const beforeAllocated = progress.total_allocated_qty;
       const now = new Date().toISOString();
       order.cancelled_at = now;
       order.cancelled_by = ctx.userId;
       order.cancellation_reason = reason.trim();
       order.updated_at = now;
+      order.updated_by = ctx.userId;
+
+      // Cancel any DRAFT shipments linked to this cancelled PO so reserved stock returns cleanly to Gudang Pusat
+      for (const sh of this.shipments.values()) {
+        if (sh.status === 'draft' && this.shipmentOrders.get(sh.id)?.has(orderId)) {
+          sh.status = 'cancelled';
+          sh.cancelled_at = now;
+          sh.cancelled_by = ctx.userId;
+          sh.cancellation_reason = `Otomatis dibatalkan karena ${order.order_no} dibatalkan`;
+        }
+      }
 
       const updated = this.buildOrderWithProgress(order);
       this.appendAudit(
@@ -1686,8 +2284,8 @@ export class CheeseOpsStore {
         'cancel_order',
         'orders',
         orderId,
-        { status: progress.status, cancelled_at: null },
-        { status: updated.status, cancelled_at: now },
+        { status: progress.status, cancelled_at: null, allocated_qty: beforeAllocated },
+        { status: updated.status, cancelled_at: now, released_to_central_free_stock: beforeAllocated },
         reason.trim()
       );
       return updated;
@@ -1828,7 +2426,11 @@ export class CheeseOpsStore {
     const rawItems = Array.from(this.batchItems.values()).filter((i) => i.batch_id === batch.id);
     const batchItemIds = new Set(rawItems.map((i) => i.id));
     const batchAllocs = Array.from(this.allocations.values())
-      .filter((a) => batchItemIds.has(a.batch_item_id))
+      .filter((a) => {
+        if (!batchItemIds.has(a.batch_item_id)) return false;
+        const ord = this.orders.get(a.order_id);
+        return Boolean(ord && !ord.cancelled_at);
+      })
       .map((a) => {
         const order = this.orders.get(a.order_id);
         const outlet = order ? this.outlets.get(order.outlet_id) : undefined;
@@ -1856,6 +2458,9 @@ export class CheeseOpsStore {
 
     const creator = this.users.get(batch.created_by);
     const updater = batch.updated_by ? this.users.get(batch.updated_by) : undefined;
+    const batchUsages = this.rawMaterialUsages.filter((u) => u.production_batch_id === batch.id);
+    const materialUsageCost = batchUsages.reduce((s, u) => s + u.total_cost_idr, 0);
+    const materialRejectCost = batchUsages.reduce((s, u) => s + u.reject_cost_idr, 0);
     return {
       ...batch,
       created_by_name: creator?.full_name ?? 'Sistem',
@@ -1864,19 +2469,49 @@ export class CheeseOpsStore {
       updated_by_name: updater?.full_name ?? null,
       items,
       allocations: batchAllocs,
+      material_usage_cost_idr: materialUsageCost,
+      material_reject_cost_idr: materialRejectCost,
     };
+  }
+
+  private canViewFinancialCosts(roles: AppRole[]): boolean {
+    return roles.includes('master') || roles.includes('supervisor');
+  }
+
+  private sanitizeProductionBatchForRole(
+    ctx: AuthenticatedContext,
+    batch: ProductionBatch
+  ): ProductionBatch {
+    if (this.canViewFinancialCosts(ctx.roles)) return batch;
+    const { material_usage_cost_idr: _u, material_reject_cost_idr: _r, ...safe } = batch;
+    return safe;
   }
 
   listProductionBatches(
     ctx: AuthenticatedContext,
-    params: { search?: string; createdBy?: string; dateFrom?: string; dateTo?: string; page?: number; pageSize?: number }
+    params: {
+      search?: string;
+      createdBy?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      qcFilter?: 'all' | 'good' | 'reject';
+      page?: number;
+      pageSize?: number;
+    }
   ): PaginatedResponse<ProductionBatch> {
     this.requirePerm(ctx, 'production:read');
     const q = (params.search ?? '').trim().toLowerCase();
-    let list = Array.from(this.batches.values()).map((b) => this.buildProductionBatch(b));
+    let list = Array.from(this.batches.values()).map((b) =>
+      this.sanitizeProductionBatchForRole(ctx, this.buildProductionBatch(b))
+    );
     if (params.createdBy) list = list.filter((b) => b.created_by === params.createdBy);
     if (params.dateFrom) list = list.filter((b) => b.production_date >= params.dateFrom!);
     if (params.dateTo) list = list.filter((b) => b.production_date <= params.dateTo!);
+    if (params.qcFilter === 'good') {
+      list = list.filter((b) => b.items.some((i) => i.good_qty > 0));
+    } else if (params.qcFilter === 'reject') {
+      list = list.filter((b) => b.items.some((i) => i.reject_qty > 0));
+    }
     if (q) {
       list = list.filter(
         (b) =>
@@ -1886,6 +2521,7 @@ export class CheeseOpsStore {
           b.items.some((i) => (i.product_name ?? '').toLowerCase().includes(q))
       );
     }
+    list = list.filter((b) => b.status !== 'voided');
     list.sort((a, b) => b.production_date.localeCompare(a.production_date) || b.created_at.localeCompare(a.created_at));
     return this.paginate(list, params.page, params.pageSize);
   }
@@ -1898,7 +2534,7 @@ export class CheeseOpsStore {
       production_time?: string;
       pic_name_snapshot?: string;
       notes?: string | null;
-      reason: string;
+      reason?: string;
       items?: Array<{
         item_id: string;
         good_qty: number;
@@ -1908,10 +2544,14 @@ export class CheeseOpsStore {
       }>;
     }
   ): Promise<ProductionBatch> {
-    this.requirePerm(ctx, 'master:edit_any_data');
+    if (!hasPermission(ctx.roles, 'production:write') && !hasPermission(ctx.roles, 'master:edit_any_data')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Anda tidak memiliki izin mengubah batch produksi');
+    }
     return this.locks.withLocks([`batch:${batchId}`], () => {
       const batch = this.batches.get(batchId);
-      if (!batch) throw new DomainError(404, 'BATCH_NOT_FOUND', 'Batch produksi tidak ditemukan');
+      if (!batch || batch.status === 'voided') {
+        throw new DomainError(404, 'BATCH_NOT_FOUND', 'Batch produksi tidak ditemukan');
+      }
 
       const beforeBuilt = this.buildProductionBatch(batch);
       const now = new Date().toISOString();
@@ -1950,8 +2590,8 @@ export class CheeseOpsStore {
               business_date: input.production_date ?? batch.production_date,
               source_table: 'master_batch_edit',
               source_id: crypto.randomUUID(),
-              source_ref: `${batch.batch_no} (Master Edit)`,
-              reason: `Koreksi Master pada ${batch.batch_no}: ${input.reason.trim()}`,
+              source_ref: `${batch.batch_no} (Edit)`,
+              reason: input.reason?.trim() || `Pembaruan batch ${batch.batch_no} oleh ${ctx.fullName}`,
               created_by: ctx.userId,
               reverses_movement_id: null,
             });
@@ -1970,7 +2610,13 @@ export class CheeseOpsStore {
       batch.updated_at = now;
       batch.updated_by = ctx.userId;
 
+      // Resynchronize Raw Material consumption when batch quantities/date change
+      this.reverseProductionMaterialConsumption(batchId);
+      const updatedBatchItems = Array.from(this.batchItems.values()).filter((i) => i.batch_id === batchId);
+      const warnings = this.applyProductionMaterialConsumption(ctx, batch, updatedBatchItems);
+
       const afterBuilt = this.buildProductionBatch(batch);
+      if (warnings.length > 0) afterBuilt.material_warnings = warnings;
       this.appendAudit(
         ctx,
         'master_update_production_batch',
@@ -1988,9 +2634,84 @@ export class CheeseOpsStore {
           notes: afterBuilt.notes,
           items: afterBuilt.items.map((i) => ({ id: i.id, good: i.good_qty, reject: i.reject_qty })),
         },
-        input.reason.trim()
+        input.reason?.trim() || `Pembaruan batch produksi oleh ${ctx.fullName}`
       );
-      return afterBuilt;
+      return this.sanitizeProductionBatchForRole(ctx, afterBuilt);
+    });
+  }
+
+  async voidProductionBatch(
+    ctx: AuthenticatedContext,
+    batchId: string,
+    reason?: string
+  ): Promise<{ voided: boolean; batch_no: string }> {
+    if (!hasPermission(ctx.roles, 'production:write') && !hasPermission(ctx.roles, 'master:edit_any_data')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Anda tidak memiliki izin menghapus/membatalkan batch produksi');
+    }
+    return this.locks.withLocks([`batch:${batchId}`], () => {
+      const batch = this.batches.get(batchId);
+      if (!batch || batch.status === 'voided') {
+        throw new DomainError(404, 'BATCH_NOT_FOUND', 'Batch produksi tidak ditemukan');
+      }
+      const built = this.buildProductionBatch(batch);
+      const totalAllocated = built.items.reduce((s, i) => s + (i.allocated_qty ?? 0), 0);
+      if (totalAllocated > 0) {
+        throw new DomainError(
+          409,
+          'BATCH_HAS_ALLOCATIONS',
+          `Batch ${batch.batch_no} tidak dapat dihapus karena ${totalAllocated} unit sudah dialokasikan ke PO aktif.`
+        );
+      }
+
+      for (const item of built.items) {
+        if (item.good_qty > 0) {
+          const onHand = this.getProductOnHand(item.product_id);
+          if (!this.settings.allow_negative_stock && onHand < item.good_qty) {
+            throw new DomainError(
+              409,
+              'INSUFFICIENT_STOCK_FOR_VOID',
+              `Stok gudang ${item.product_name} (${onHand}) lebih kecil dari hasil batch (${item.good_qty}) sehingga tidak dapat dihapus`
+            );
+          }
+        }
+      }
+
+      const today = getJakartaDateParts().isoDate;
+      for (const item of built.items) {
+        if (item.good_qty > 0) {
+          this.appendMovement({
+            product_id: item.product_id,
+            movement_type: 'correction',
+            qty_delta: -item.good_qty,
+            unit_snapshot: item.unit_snapshot,
+            business_date: today,
+            source_table: 'production_batches',
+            source_id: batch.id,
+            source_ref: `${batch.batch_no} (Hapus)`,
+            reason: reason?.trim() || `Pembatalan/hapus batch ${batch.batch_no} oleh ${ctx.fullName}`,
+            created_by: ctx.userId,
+            reverses_movement_id: null,
+          });
+        }
+      }
+
+      batch.status = 'voided';
+      batch.updated_at = new Date().toISOString();
+      batch.updated_by = ctx.userId;
+
+      // Restore raw materials consumed by this voided production batch
+      this.reverseProductionMaterialConsumption(batchId);
+
+      this.appendAudit(
+        ctx,
+        'void_production_batch',
+        'production_batches',
+        batchId,
+        { batch_no: batch.batch_no, status: 'posted' },
+        { batch_no: batch.batch_no, status: 'voided' },
+        reason?.trim() || `Batch dihapus oleh ${ctx.fullName}`
+      );
+      return { voided: true, batch_no: batch.batch_no };
     });
   }
 
@@ -2013,6 +2734,11 @@ export class CheeseOpsStore {
         order_id: string;
         order_item_id: string;
         qty: number;
+      }>;
+      material_overrides?: Array<{
+        raw_material_id: string;
+        qty_used: number;
+        notes?: string | null;
       }>;
     },
     idempotencyKey?: string
@@ -2172,7 +2898,19 @@ export class CheeseOpsStore {
         this.allocations.set(pa.id, pa);
       }
 
+      // Automatically deduct raw materials from BOM recipes (or kitchen overrides) & compute Rupiah cost
+      const createdBatchItems = Array.from(this.batchItems.values()).filter((i) => i.batch_id === batchId);
+      const materialWarnings = this.applyProductionMaterialConsumption(
+        ctx,
+        batch,
+        createdBatchItems,
+        input.material_overrides
+      );
+
       const result = this.buildProductionBatch(batch);
+      if (materialWarnings.length > 0) {
+        result.material_warnings = materialWarnings;
+      }
       this.appendAudit(
         ctx,
         'post_production_batch',
@@ -2187,8 +2925,9 @@ export class CheeseOpsStore {
         },
         input.notes ?? null
       );
-      this.saveIdempotency(ctx.userId, idempotencyKey, 'post_production_batch', result);
-      return result;
+      const safeResult = this.sanitizeProductionBatchForRole(ctx, result);
+      this.saveIdempotency(ctx.userId, idempotencyKey, 'post_production_batch', safeResult);
+      return safeResult;
     });
   }
 
@@ -2234,7 +2973,8 @@ export class CheeseOpsStore {
     for (const a of this.allocations.values()) {
       const bi = this.batchItems.get(a.batch_item_id);
       const batch = bi ? this.batches.get(bi.batch_id) : undefined;
-      if (batch?.status === 'posted') {
+      const order = this.orders.get(a.order_id);
+      if (batch?.status === 'posted' && order && !order.cancelled_at) {
         allocByProduct.set(a.product_id, roundQty((allocByProduct.get(a.product_id) ?? 0) + a.qty));
       }
     }
@@ -2472,6 +3212,7 @@ export class CheeseOpsStore {
       search?: string;
       outletId?: string;
       status?: ShipmentStatus | '';
+      view?: 'active' | 'archived' | 'archived_delivered' | 'archived_cancelled' | 'all';
       createdBy?: string;
       dateFrom?: string;
       dateTo?: string;
@@ -2483,7 +3224,17 @@ export class CheeseOpsStore {
     const q = (params.search ?? '').trim().toLowerCase();
     let list = Array.from(this.shipments.values()).map((s) => this.buildShipment(ctx, s));
     if (params.outletId) list = list.filter((s) => s.outlet_id === params.outletId);
-    if (params.status) list = list.filter((s) => s.status === params.status);
+    if (params.status) {
+      list = list.filter((s) => s.status === params.status);
+    } else if (params.view === 'active') {
+      list = list.filter((s) => s.status === 'draft' || s.status === 'dispatched');
+    } else if (params.view === 'archived') {
+      list = list.filter((s) => s.status === 'delivered' || s.status === 'cancelled');
+    } else if (params.view === 'archived_delivered') {
+      list = list.filter((s) => s.status === 'delivered');
+    } else if (params.view === 'archived_cancelled') {
+      list = list.filter((s) => s.status === 'cancelled');
+    }
     if (params.createdBy) list = list.filter((s) => s.created_by === params.createdBy);
     if (params.dateFrom) list = list.filter((s) => s.shipment_date >= params.dateFrom!);
     if (params.dateTo) list = list.filter((s) => s.shipment_date <= params.dateTo!);
@@ -2545,8 +3296,124 @@ export class CheeseOpsStore {
           additional_notes: sh.additional_notes,
           received_by_name: sh.received_by_name,
         },
-        input.reason.trim()
+        input.reason?.trim() || `Pembaruan Surat Jalan oleh ${ctx.fullName}`
       );
+      return this.buildShipment(ctx, sh);
+    });
+  }
+
+  async updateDraftShipment(
+    ctx: AuthenticatedContext,
+    shipmentId: string,
+    input: {
+      shipment_date?: string;
+      pic_name_snapshot?: string;
+      additional_notes?: string | null;
+      dispatch_immediately?: boolean;
+      items?: Array<{ order_id: string; order_item_id: string; product_id: string; qty: number }>;
+    }
+  ): Promise<Shipment> {
+    this.requirePerm(ctx, 'shipments:write');
+    if (input.dispatch_immediately) {
+      this.requirePerm(ctx, 'shipments:dispatch');
+    }
+    return this.locks.withLocks([`shipment:${shipmentId}`], () => {
+      const sh = this.shipments.get(shipmentId);
+      if (!sh) throw new DomainError(404, 'SHIPMENT_NOT_FOUND', 'Surat Jalan tidak ditemukan');
+      if (sh.status !== 'draft') {
+        throw new DomainError(
+          409,
+          'NOT_A_DRAFT',
+          'Hanya Surat Jalan berstatus Draft yang dapat diedit item atau dilanjutkan dari draft'
+        );
+      }
+
+      const before = {
+        shipment_date: sh.shipment_date,
+        pic_name_snapshot: sh.pic_name_snapshot,
+        additional_notes: sh.additional_notes,
+        item_count: Array.from(this.shipmentItems.values()).filter((i) => i.shipment_id === shipmentId).length,
+      };
+
+      if (input.items && input.items.length > 0) {
+        const orderIds = new Set<string>();
+        const seenOrderItems = new Set<string>();
+        for (const item of input.items) {
+          if (seenOrderItems.has(item.order_item_id)) {
+            throw new DomainError(400, 'DUPLICATE_SHIPMENT_ITEM', 'Baris PO duplikat dalam satu Surat Jalan');
+          }
+          seenOrderItems.add(item.order_item_id);
+          const order = this.orders.get(item.order_id);
+          if (!order || order.cancelled_at) {
+            throw new DomainError(400, 'INVALID_ORDER', 'PO tidak ditemukan atau sudah dibatalkan');
+          }
+          if (order.outlet_id !== sh.outlet_id) {
+            throw new DomainError(400, 'CROSS_OUTLET_SHIPMENT', 'Semua PO dalam satu SJ harus milik outlet yang sama');
+          }
+          const oi = this.orderItems.get(item.order_item_id);
+          if (!oi || oi.order_id !== item.order_id || oi.product_id !== item.product_id) {
+            throw new DomainError(400, 'INVALID_ORDER_ITEM', 'Baris PO tidak valid');
+          }
+          const orderProg = this.buildOrderWithProgress(order);
+          const itemProg = orderProg.items.find((i) => i.id === oi.id)!;
+          if (roundQty(item.qty) > itemProg.remaining_ship) {
+            throw new DomainError(
+              409,
+              'EXCEEDS_REMAINING_SHIP',
+              `Qty kirim (${item.qty}) melebihi sisa siap kirim PO ${order.order_no} (${itemProg.remaining_ship})`
+            );
+          }
+          orderIds.add(order.id);
+        }
+
+        for (const [key, existingItem] of this.shipmentItems.entries()) {
+          if (existingItem.shipment_id === shipmentId) {
+            this.shipmentItems.delete(key);
+          }
+        }
+        const now = new Date().toISOString();
+        for (const item of input.items) {
+          const prod = this.products.get(item.product_id)!;
+          const si: ShipmentItem = {
+            id: crypto.randomUUID(),
+            shipment_id: shipmentId,
+            order_id: item.order_id,
+            order_item_id: item.order_item_id,
+            product_id: prod.id,
+            qty: roundQty(item.qty),
+            unit_snapshot: prod.base_unit,
+            created_at: now,
+          };
+          this.shipmentItems.set(si.id, si);
+        }
+        this.shipmentOrders.set(shipmentId, orderIds);
+      }
+
+      if (input.shipment_date !== undefined) sh.shipment_date = input.shipment_date;
+      if (input.pic_name_snapshot !== undefined) sh.pic_name_snapshot = input.pic_name_snapshot.trim();
+      if (input.additional_notes !== undefined) sh.additional_notes = input.additional_notes?.trim() || null;
+      sh.updated_at = new Date().toISOString();
+      sh.updated_by = ctx.userId;
+
+      if (input.dispatch_immediately) {
+        this.executeDispatchLocked(ctx, sh);
+      }
+
+      this.appendAudit(
+        ctx,
+        'update_draft_shipment',
+        'shipments',
+        shipmentId,
+        before,
+        {
+          shipment_date: sh.shipment_date,
+          pic_name_snapshot: sh.pic_name_snapshot,
+          additional_notes: sh.additional_notes,
+          status: sh.status,
+        },
+        input.dispatch_immediately ? 'Edit Draft SJ & langsung Dispatch' : 'Pembaruan Draft SJ'
+      );
+
       return this.buildShipment(ctx, sh);
     });
   }
@@ -3158,6 +4025,67 @@ export class CheeseOpsStore {
       }))
       .slice(0, 10);
 
+    // Production Plan based on active POs (% achieved per SKU for Admin & Production planning)
+    const planMap = new Map<
+      string,
+      {
+        product_id: string;
+        sku: string | null;
+        product_name: string;
+        image_url?: string | null;
+        base_unit: string;
+        ordered_qty: number;
+        achieved_qty: number;
+        remaining_qty: number;
+        po_ids: Set<string>;
+      }
+    >();
+    for (const o of allOrders) {
+      if (o.status === 'Terkirim' || o.status === 'Dibatalkan') continue;
+      for (const it of o.items) {
+        const prod = this.products.get(it.product_id);
+        const entry = planMap.get(it.product_id) ?? {
+          product_id: it.product_id,
+          sku: it.product_sku ?? prod?.sku ?? null,
+          product_name: it.product_name,
+          image_url: prod?.image_url ?? null,
+          base_unit: it.unit_snapshot,
+          ordered_qty: 0,
+          achieved_qty: 0,
+          remaining_qty: 0,
+          po_ids: new Set<string>(),
+        };
+        entry.ordered_qty = roundQty(entry.ordered_qty + it.ordered_qty);
+        entry.achieved_qty = roundQty(entry.achieved_qty + it.allocated_good_qty);
+        entry.remaining_qty = roundQty(entry.remaining_qty + it.remaining_production);
+        entry.po_ids.add(o.id);
+        planMap.set(it.product_id, entry);
+      }
+    }
+    const productionPlan: ProductionPlanItem[] = Array.from(planMap.values())
+      .map((p) => ({
+        product_id: p.product_id,
+        sku: p.sku,
+        product_name: p.product_name,
+        image_url: p.image_url,
+        base_unit: p.base_unit,
+        ordered_qty: p.ordered_qty,
+        achieved_qty: p.achieved_qty,
+        remaining_qty: p.remaining_qty,
+        achievement_pct:
+          p.ordered_qty > 0 ? Math.min(100, Math.round((p.achieved_qty / p.ordered_qty) * 1000) / 10) : 100,
+        po_count: p.po_ids.size,
+      }))
+      .sort((a, b) => b.remaining_qty - a.remaining_qty || a.achievement_pct - b.achievement_pct);
+
+    const readyToShipOrders = allOrders
+      .filter((o) => o.status === 'Siap dikirim' || o.status === 'Parsial')
+      .sort((a, b) => a.order_date.localeCompare(b.order_date));
+
+    const lossReport = this.canViewFinancialCosts(ctx.roles)
+      ? this.buildDashboardLossReport(periodStart, periodEnd)
+      : undefined;
+
     return {
       period_start: periodStart,
       period_end: periodEnd,
@@ -3181,12 +4109,350 @@ export class CheeseOpsStore {
       daily_trend: dailyTrend,
       outlet_bars: outletBars,
       product_stock_bars: productStockBars,
+      production_plan: productionPlan,
+      ready_to_ship_orders: readyToShipOrders,
+      ...(lossReport ? { loss_report: lossReport } : {}),
+    };
+  }
+
+  /**
+   * Computes exact historical FIFO unit cost (Rp/unit) for a raw material AS OF a specific date.
+   * Replays purchases & usages chronologically up to targetDate so losses on past dates
+   * are strictly valued using the FIFO price active on THAT exact day!
+   */
+  private getRawMaterialUnitCostOnDate(rawMaterialId: string, targetDate: string): number {
+    const mat = this.rawMaterials.get(rawMaterialId);
+    if (!mat) return 0;
+
+    type ReplayEv =
+      | { kind: 'buy'; date: string; createdAt: string; qty: number; unitCost: number }
+      | { kind: 'use'; date: string; createdAt: string; qty: number };
+
+    const events: ReplayEv[] = [];
+    for (const p of this.rawMaterialPurchases) {
+      if (p.raw_material_id === rawMaterialId && p.purchase_date <= targetDate) {
+        events.push({
+          kind: 'buy',
+          date: p.purchase_date,
+          createdAt: p.created_at,
+          qty: roundQty(p.qty),
+          unitCost: p.unit_cost_idr,
+        });
+      }
+    }
+    for (const u of this.rawMaterialUsages) {
+      if (u.raw_material_id === rawMaterialId && u.usage_date <= targetDate) {
+        events.push({
+          kind: 'use',
+          date: u.usage_date,
+          createdAt: u.created_at,
+          qty: roundQty(u.qty_used),
+        });
+      }
+    }
+    events.sort((a, b) => {
+      const dc = a.date.localeCompare(b.date);
+      if (dc !== 0) return dc;
+      if (a.kind !== b.kind) return a.kind === 'buy' ? -1 : 1;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+
+    const lots: Array<{ rem: number; unitCost: number }> = [];
+    let lastKnownCost = 0;
+
+    for (const ev of events) {
+      if (ev.kind === 'buy') {
+        lots.push({ rem: ev.qty, unitCost: ev.unitCost });
+        lastKnownCost = ev.unitCost;
+      } else if (ev.qty < 0) {
+        const addQty = roundQty(-ev.qty);
+        const refCost = lots.find((l) => l.rem > 0)?.unitCost ?? lastKnownCost;
+        lots.push({ rem: addQty, unitCost: refCost });
+      } else {
+        let need = ev.qty;
+        for (const lot of lots) {
+          if (need <= 0.0001) break;
+          if (lot.rem <= 0.0001) continue;
+          const take = Math.min(lot.rem, need);
+          lot.rem = roundQty(lot.rem - take);
+          need = roundQty(need - take);
+          lastKnownCost = lot.unitCost;
+        }
+      }
+    }
+
+    const activeLot = lots.find((l) => l.rem > 0.0001);
+    if (activeLot) return activeLot.unitCost;
+    if (lastKnownCost > 0) return lastKnownCost;
+    return mat.avg_unit_cost ?? 0;
+  }
+
+  /**
+   * Computes exact HPP (Rp per 1 pcs/unit) for a finished cake product AS OF a specific event date!
+   * Priority 1: Actual FIFO production cost for that product on that exact date.
+   * Priority 2: BOM recipe quantities x historical FIFO raw material prices on that exact date.
+   */
+  private getProductHppOnDate(
+    productId: string,
+    targetDate: string
+  ): { hpp_unit_idr: number; basis: string } {
+    // 1. Check if there was a posted production batch for this product on targetDate
+    const sameDayBatchIds = new Set<string>();
+    let sameDayProducedQty = 0;
+    for (const batch of this.batches.values()) {
+      if (batch.status !== 'posted' || batch.production_date !== targetDate) continue;
+      const built = this.buildProductionBatch(batch);
+      const hitItem = built.items.find((it) => it.product_id === productId);
+      if (hitItem && hitItem.good_qty + hitItem.reject_qty > 0) {
+        // Use exact same-day FIFO batch cost when the batch only produced this product or usages carry product_id
+        const sameDayProdUsages = this.rawMaterialUsages.filter(
+          (u) => u.production_batch_id === batch.id && u.product_id === productId
+        );
+        if (sameDayProdUsages.length > 0 || built.items.length === 1) {
+          sameDayBatchIds.add(batch.id);
+          sameDayProducedQty += hitItem.good_qty + hitItem.reject_qty;
+        }
+      }
+    }
+    if (sameDayBatchIds.size > 0 && sameDayProducedQty > 0) {
+      let totalCost = 0;
+      for (const u of this.rawMaterialUsages) {
+        if (!u.production_batch_id || !sameDayBatchIds.has(u.production_batch_id)) continue;
+        if (u.product_id && u.product_id !== productId) continue;
+        totalCost += u.total_cost_idr;
+      }
+      if (totalCost > 0) {
+        return {
+          hpp_unit_idr: Math.round(totalCost / sameDayProducedQty),
+          basis: `FIFO Produksi ${formatJakartaDate(targetDate)}`,
+        };
+      }
+    }
+
+    // 2. Compute exact BOM recipe x historical FIFO unit costs on targetDate
+    const recipeItems = this.productRecipes.get(productId) ?? [];
+    if (recipeItems.length > 0) {
+      const bomHpp = recipeItems.reduce((sum, ri) => {
+        const unitCostOnDate = this.getRawMaterialUnitCostOnDate(ri.raw_material_id, targetDate);
+        return sum + Math.round(ri.qty_per_unit * unitCostOnDate);
+      }, 0);
+      if (bomHpp > 0) {
+        return {
+          hpp_unit_idr: bomHpp,
+          basis: `BOM × Harga FIFO ${formatJakartaDate(targetDate)}`,
+        };
+      }
+    }
+
+    return { hpp_unit_idr: 0, basis: 'Belum ada resep BOM' };
+  }
+
+  /**
+   * Builds the Master & Supervisor Executive Loss Report across:
+   *  1. Reject QC Produksi (FIFO cost on production date)
+   *  2. Susut SO & Waste Bahan Baku (FIFO cost on occurrence date)
+   *  3. Hilang / Rusak / Expired Cabang & Koreksi Kurang Gudang (HPP on occurrence date!)
+   */
+  private buildDashboardLossReport(periodStart: string, periodEnd: string): DashboardLossReport {
+    const events: DashboardLossEvent[] = [];
+    const formatWibTime = (iso: string): string => {
+      try {
+        const t = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Jakarta',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).format(new Date(iso));
+        return `${t} WIB`;
+      } catch {
+        return '—';
+      }
+    };
+
+    // 1. Production QC Rejects
+    for (const batch of this.batches.values()) {
+      if (batch.status !== 'posted') continue;
+      if (batch.production_date < periodStart || batch.production_date > periodEnd) continue;
+      const built = this.buildProductionBatch(batch);
+      const rejectItems = built.items.filter((i) => i.reject_qty > 0);
+      if (rejectItems.length === 0) continue;
+
+      const batchRejectCost = built.material_reject_cost_idr ?? 0;
+      // Weight each rejected product by its BOM HPP on that date so multi-SKU batches allocate exact Rp!
+      const weighted = rejectItems.map((it) => {
+        const hppInfo = this.getProductHppOnDate(it.product_id, batch.production_date);
+        const est = Math.round(it.reject_qty * hppInfo.hpp_unit_idr);
+        return { it, hppInfo, est };
+      });
+      const sumEst = weighted.reduce((s, w) => s + w.est, 0);
+
+      for (const { it, hppInfo, est } of weighted) {
+        const lossVal =
+          batchRejectCost > 0
+            ? sumEst > 0
+              ? Math.round((est / sumEst) * batchRejectCost)
+              : Math.round(batchRejectCost / weighted.length)
+            : est;
+        const hppUnit =
+          it.reject_qty > 0 && lossVal > 0
+            ? Math.round(lossVal / it.reject_qty)
+            : hppInfo.hpp_unit_idr;
+
+        events.push({
+          id: `loss-prd-${it.id}`,
+          event_date: batch.production_date,
+          event_time_wib: `${batch.production_time || '07:00'} WIB`,
+          created_at: batch.created_at,
+          source: 'production_reject',
+          source_label: 'Reject QC Produksi',
+          location: 'Dapur Produksi Pusat',
+          ref_no: batch.batch_no,
+          item_name: it.product_name ?? 'Produk Kue',
+          qty_lost: it.reject_qty,
+          unit: it.unit_snapshot,
+          hpp_unit_on_date_idr: hppUnit,
+          hpp_basis: `FIFO Batch ${formatJakartaDate(batch.production_date)}`,
+          loss_value_idr: lossVal,
+          reason: it.reject_reason || 'Reject QC',
+          pic_name: batch.pic_name_snapshot || built.created_by_name || 'Produksi',
+        });
+      }
+    }
+
+    // 2. Raw Material SO Shrinkage (so_loss) & Waste/Expired (waste)
+    for (const u of this.rawMaterialUsages) {
+      if (u.usage_date < periodStart || u.usage_date > periodEnd) continue;
+      if (u.usage_type !== 'so_loss' && u.usage_type !== 'waste') continue;
+      const lossVal =
+        u.usage_type === 'so_loss' ? Math.abs(u.so_variance_idr ?? 0) : Math.abs(u.total_cost_idr);
+      const qtyLost = Math.abs(u.qty_used);
+      const hppUnit = qtyLost > 0 ? Math.round((lossVal / qtyLost) * 100) / 100 : u.unit_cost_idr;
+      events.push({
+        id: `loss-rm-${u.id}`,
+        event_date: u.usage_date,
+        event_time_wib: formatWibTime(u.created_at),
+        created_at: u.created_at,
+        source: u.usage_type === 'so_loss' ? 'raw_material_so_loss' : 'raw_material_waste',
+        source_label: u.usage_type === 'so_loss' ? 'Susut SO Bahan Baku' : 'Bahan Baku Rusak / Waste',
+        location: 'Gudang Bahan Baku Pusat',
+        ref_no: u.batch_no || (u.usage_type === 'so_loss' ? 'SO-BB' : 'WASTE-BB'),
+        item_name: u.raw_material_name,
+        qty_lost: qtyLost,
+        unit: u.unit,
+        hpp_unit_on_date_idr: hppUnit,
+        hpp_basis: u.fifo_breakdown || `FIFO Lot ${formatJakartaDate(u.usage_date)}`,
+        loss_value_idr: lossVal,
+        reason: u.notes || (u.usage_type === 'so_loss' ? 'Selisih kurang Stock Opname' : 'Bahan rusak/basi'),
+        pic_name: u.created_by_name,
+      });
+    }
+
+    // 3. Branch Losses & Damage (stock_loss, waste_damage, other_out) valued at HPP on THAT day!
+    for (const m of this.outletMovements) {
+      if (m.business_date < periodStart || m.business_date > periodEnd) continue;
+      if (m.movement_type !== 'stock_loss' && m.movement_type !== 'waste_damage' && m.movement_type !== 'other_out') {
+        continue;
+      }
+      const qtyLost = roundQty(Math.abs(m.qty_delta));
+      if (qtyLost <= 0) continue;
+      const prod = this.products.get(m.product_id);
+      const outlet = this.outlets.get(m.outlet_id);
+      const actor = this.users.get(m.created_by);
+      const hppInfo = this.getProductHppOnDate(m.product_id, m.business_date);
+      const lossVal = Math.round(qtyLost * hppInfo.hpp_unit_idr);
+      const isWaste = m.movement_type === 'waste_damage';
+
+      events.push({
+        id: `loss-br-${m.id}`,
+        event_date: m.business_date,
+        event_time_wib: formatWibTime(m.created_at),
+        created_at: m.created_at,
+        source: isWaste ? 'branch_waste' : 'branch_loss',
+        source_label: isWaste
+          ? 'Rusak / Basi / Expired Cabang'
+          : m.movement_type === 'stock_loss'
+            ? 'Hilang / Selisih SO Cabang'
+            : 'Keluar Lainnya Cabang',
+        location: outlet ? `${outlet.name} (${outlet.code})` : 'Outlet Cabang',
+        ref_no: m.source_ref || 'OUT-LOSS',
+        item_name: prod?.name ?? 'Produk Kue',
+        qty_lost: qtyLost,
+        unit: m.unit_snapshot,
+        hpp_unit_on_date_idr: hppInfo.hpp_unit_idr,
+        hpp_basis: hppInfo.basis,
+        loss_value_idr: lossVal,
+        reason: m.reason || 'Kehilangan / kerusakan stok cabang',
+        pic_name: actor?.full_name ?? 'Admin Cabang',
+      });
+    }
+
+    // 4. Central Warehouse Manual Shrinkage / Loss (adjustment_out) valued at HPP on THAT day!
+    for (const m of this.movements) {
+      if (m.business_date < periodStart || m.business_date > periodEnd) continue;
+      if (m.movement_type !== 'adjustment_out' || m.source_table !== 'manual_adjustment') continue;
+      const qtyLost = roundQty(Math.abs(m.qty_delta));
+      if (qtyLost <= 0) continue;
+      const prod = this.products.get(m.product_id);
+      const actor = this.users.get(m.created_by);
+      const hppInfo = this.getProductHppOnDate(m.product_id, m.business_date);
+      const lossVal = Math.round(qtyLost * hppInfo.hpp_unit_idr);
+
+      events.push({
+        id: `loss-wh-${m.id}`,
+        event_date: m.business_date,
+        event_time_wib: formatWibTime(m.created_at),
+        created_at: m.created_at,
+        source: 'warehouse_loss',
+        source_label: 'Koreksi Kurang / Hilang Gudang',
+        location: 'Gudang Besar Pusat',
+        ref_no: m.source_ref || 'ADJ-OUT',
+        item_name: prod?.name ?? 'Produk Kue',
+        qty_lost: qtyLost,
+        unit: m.unit_snapshot,
+        hpp_unit_on_date_idr: hppInfo.hpp_unit_idr,
+        hpp_basis: hppInfo.basis,
+        loss_value_idr: lossVal,
+        reason: m.reason || 'Koreksi pengurangan stok gudang',
+        pic_name: actor?.full_name ?? 'Admin Gudang',
+      });
+    }
+
+    events.sort((a, b) => b.event_date.localeCompare(a.event_date) || b.created_at.localeCompare(a.created_at));
+
+    const prodRej = events.filter((e) => e.source === 'production_reject');
+    const rmLoss = events.filter(
+      (e) => e.source === 'raw_material_so_loss' || e.source === 'raw_material_waste'
+    );
+    const brWhLoss = events.filter(
+      (e) => e.source === 'branch_loss' || e.source === 'branch_waste' || e.source === 'warehouse_loss'
+    );
+
+    const productionRejectLossIdr = prodRej.reduce((s, e) => s + e.loss_value_idr, 0);
+    const rawMaterialLossIdr = rmLoss.reduce((s, e) => s + e.loss_value_idr, 0);
+    const branchAndWarehouseLossIdr = brWhLoss.reduce((s, e) => s + e.loss_value_idr, 0);
+
+    return {
+      total_loss_idr: productionRejectLossIdr + rawMaterialLossIdr + branchAndWarehouseLossIdr,
+      total_events: events.length,
+      production_reject_loss_idr: productionRejectLossIdr,
+      production_reject_count: prodRej.length,
+      raw_material_loss_idr: rawMaterialLossIdr,
+      raw_material_loss_count: rmLoss.length,
+      branch_and_warehouse_loss_idr: branchAndWarehouseLossIdr,
+      branch_and_warehouse_loss_count: brWhLoss.length,
+      events,
     };
   }
 
   getReportData(
     ctx: AuthenticatedContext,
-    params: { type: 'orders' | 'production' | 'inventory' | 'shipments'; dateFrom: string; dateTo: string }
+    params: {
+      type: 'orders' | 'production' | 'inventory' | 'shipments';
+      dateFrom: string;
+      dateTo: string;
+      timeFrom?: string;
+      timeTo?: string;
+    }
   ) {
     this.requirePerm(ctx, 'reports:read');
     if (params.type === 'orders') {
@@ -3210,9 +4476,15 @@ export class CheeseOpsStore {
 
     if (params.type === 'production') {
       const batches = Array.from(this.batches.values())
-        .filter((b) => b.production_date >= params.dateFrom && b.production_date <= params.dateTo)
+        .filter((b) => {
+          if (b.status === 'voided') return false;
+          if (b.production_date < params.dateFrom || b.production_date > params.dateTo) return false;
+          if (params.timeFrom && b.production_time < params.timeFrom) return false;
+          if (params.timeTo && b.production_time > params.timeTo) return false;
+          return true;
+        })
         .map((b) => this.buildProductionBatch(b))
-        .sort((a, b) => b.production_date.localeCompare(a.production_date));
+        .sort((a, b) => b.production_date.localeCompare(a.production_date) || b.production_time.localeCompare(a.production_time));
       const flatRows = batches.flatMap((b) =>
         b.items.map((item) => ({
           batch_id: b.id,
@@ -3236,14 +4508,21 @@ export class CheeseOpsStore {
           notes: item.notes ?? b.notes ?? '',
         }))
       );
+      const totalGood = roundQty(flatRows.reduce((s, r) => s + r.good_qty, 0));
+      const totalReject = roundQty(flatRows.reduce((s, r) => s + r.reject_qty, 0));
+      const rejectPct =
+        totalGood + totalReject > 0
+          ? Math.round((totalReject / (totalGood + totalReject)) * 1000) / 10
+          : 0;
       return {
         type: 'production',
         date_from: params.dateFrom,
         date_to: params.dateTo,
         totals: {
           batch_count: batches.length,
-          total_good: roundQty(flatRows.reduce((s, r) => s + r.good_qty, 0)),
-          total_reject: roundQty(flatRows.reduce((s, r) => s + r.reject_qty, 0)),
+          total_good: totalGood,
+          total_reject: totalReject,
+          reject_rate_pct: rejectPct,
           total_allocated: roundQty(flatRows.reduce((s, r) => s + r.allocated_qty, 0)),
         },
         rows: flatRows,
@@ -3561,6 +4840,36 @@ export class CheeseOpsStore {
     return this.paginate(list, params.page, params.pageSize);
   }
 
+  getEntityEditHistory(
+    _ctx: AuthenticatedContext,
+    entityTable: string,
+    entityId: string
+  ): EditHistoryItem[] {
+    return this.auditLogs
+      .filter((a) => a.entity_table === entityTable && a.entity_id === entityId)
+      .sort((a, b) => b.id - a.id)
+      .map((a) => {
+        const actor = a.actor_user_id ? this.users.get(a.actor_user_id) : undefined;
+        const summaryParts: string[] = [];
+        if (a.after_data) {
+          for (const [k, v] of Object.entries(a.after_data)) {
+            if (v !== null && v !== undefined && typeof v !== 'object') {
+              summaryParts.push(`${k}: ${String(v)}`);
+            }
+          }
+        }
+        return {
+          id: a.id,
+          edited_at: a.created_at,
+          editor_name: actor?.full_name ?? 'Sistem',
+          editor_role: a.actor_role_snapshot ?? (actor ? actor.roles.map((r) => ROLE_LABELS[r]).join(', ') : 'Sistem'),
+          action: a.action,
+          reason: a.reason,
+          summary: summaryParts.slice(0, 4).join(' · ') || a.action,
+        };
+      });
+  }
+
   // =========================================================================
   // ENTERPRISE MULTI-DATASET DATABASE REPORT EXPORT (MASTER & SUPERVISOR)
   // =========================================================================
@@ -3570,17 +4879,23 @@ export class CheeseOpsStore {
       datasets: DatabaseExportDataset[];
       dateFrom: string;
       dateTo: string;
-      format: 'excel' | 'csv';
+      timeFrom?: string;
+      timeTo?: string;
+      format: 'excel' | 'pdf' | 'csv';
       reportTitle?: string;
     },
     isOnlineFn?: (uid: string) => boolean,
     getLastSeenFn?: (uid: string) => string | null
-  ): { meta: ExportWorkbookMeta; sheets: ExportSheet[] } {
+  ): { meta: ExportWorkbookMeta & { timeRangeLabel?: string }; sheets: ExportSheet[] } {
     this.requirePerm(ctx, 'reports:database_export');
 
     const nowIso = new Date().toISOString();
     const generatedAtWib = formatJakartaDateTime(nowIso);
-    const meta: ExportWorkbookMeta = {
+    const timeRangeLabel =
+      params.timeFrom || params.timeTo
+        ? `${params.timeFrom || '00:00'} s/d ${params.timeTo || '23:59'} WIB`
+        : undefined;
+    const meta: ExportWorkbookMeta & { timeRangeLabel?: string } = {
       companyName: this.settings.company_name || 'Jakarta Cheese Factory',
       reportTitle:
         params.reportTitle?.trim() ||
@@ -3588,6 +4903,7 @@ export class CheeseOpsStore {
       generatedAtWib,
       dateFrom: params.dateFrom,
       dateTo: params.dateTo,
+      timeRangeLabel,
       picName: ctx.fullName,
       picEmail: ctx.email,
       picRoles: ctx.roles.map((r) => ROLE_LABELS[r]).join(', '),
@@ -3651,7 +4967,13 @@ export class CheeseOpsStore {
     if (selected.has('production')) {
       const cat = catalogMap.get('production')!;
       const batches = Array.from(this.batches.values())
-        .filter((b) => b.production_date >= params.dateFrom && b.production_date <= params.dateTo)
+        .filter((b) => {
+          if (b.status === 'voided') return false;
+          if (b.production_date < params.dateFrom || b.production_date > params.dateTo) return false;
+          if (params.timeFrom && b.production_time < params.timeFrom) return false;
+          if (params.timeTo && b.production_time > params.timeTo) return false;
+          return true;
+        })
         .map((b) => this.buildProductionBatch(b))
         .sort((a, b) => b.production_date.localeCompare(a.production_date) || b.production_time.localeCompare(a.production_time));
       const rows = batches.flatMap((b) =>
@@ -3673,10 +4995,37 @@ export class CheeseOpsStore {
           it.notes ?? b.notes ?? '',
         ])
       );
+      const totalGood = roundQty(batches.reduce((s, b) => s + b.items.reduce((is, i) => is + i.good_qty, 0), 0));
+      const totalReject = roundQty(batches.reduce((s, b) => s + b.items.reduce((is, i) => is + i.reject_qty, 0), 0));
+      const rejectPct =
+        totalGood + totalReject > 0
+          ? Math.round((totalReject / (totalGood + totalReject)) * 1000) / 10
+          : 0;
+      const totalAlloc = roundQty(batches.reduce((s, b) => s + b.items.reduce((is, i) => is + (i.allocated_qty ?? 0), 0), 0));
+      const totalFree = roundQty(batches.reduce((s, b) => s + b.items.reduce((is, i) => is + (i.unallocated_free_qty ?? 0), 0), 0));
+      if (rows.length > 0) {
+        rows.push([
+          'TOTAL OUTPUT',
+          timeRangeLabel ? `Jam ${timeRangeLabel}` : `${params.dateFrom} s/d ${params.dateTo}`,
+          `${batches.length} Batch`,
+          '',
+          `Total Output (${totalGood + totalReject} unit)`,
+          '',
+          totalGood,
+          totalReject,
+          `Persentase Reject: ${rejectPct}%`,
+          totalAlloc,
+          totalFree,
+          '',
+          '',
+          '',
+          '',
+        ]);
+      }
       sheets.push({
         id: cat.id,
         sheetName: cat.sheetName,
-        title: cat.label,
+        title: timeRangeLabel ? `${cat.label} (${timeRangeLabel})` : cat.label,
         headers: [
           'No Batch',
           'Tanggal Produksi',
@@ -3976,6 +5325,81 @@ export class CheeseOpsStore {
           'Dibuat Oleh (Creator)',
           'PIC Edit Terakhir',
           'Waktu Update Terakhir (WIB)',
+        ],
+        rows,
+      });
+    }
+
+    if (selected.has('raw_materials')) {
+      const cat = catalogMap.get('raw_materials')!;
+      const rmList = this.listRawMaterials(ctx, { includeInactive: true });
+      const rows = rmList.data.map((m) => [
+        m.code,
+        m.name,
+        m.category,
+        m.unit,
+        m.current_stock,
+        m.minimum_stock,
+        formatIdr(m.avg_unit_cost),
+        formatIdr(m.stock_value_idr),
+        m.status,
+      ]);
+      const totalVal = rmList.data.reduce((s, m) => s + m.stock_value_idr, 0);
+      rows.push(['TOTAL', `${rmList.data.length} Bahan Baku`, '-', '-', '-', '-', '-', formatIdr(totalVal), '-']);
+      sheets.push({
+        id: cat.id,
+        sheetName: cat.sheetName,
+        title: cat.label,
+        headers: [
+          'Kode',
+          'Nama Bahan Baku',
+          'Kategori',
+          'Satuan',
+          'Sisa Stok',
+          'Batas Aman',
+          'Harga Rata-Rata',
+          'Valuasi (Rp)',
+          'Status',
+        ],
+        rows,
+      });
+    }
+
+    if (selected.has('raw_material_usage')) {
+      const cat = catalogMap.get('raw_material_usage')!;
+      const filtered = this.rawMaterialUsages
+        .filter((u) => u.usage_date >= params.dateFrom && u.usage_date <= params.dateTo)
+        .sort((a, b) => b.usage_date.localeCompare(a.usage_date) || b.created_at.localeCompare(a.created_at));
+      const rows = filtered.map((u) => [
+        u.usage_date,
+        u.batch_no ?? (u.usage_type === 'waste' ? 'Rusak/Susut' : u.usage_type === 'adjustment_in' ? 'Penyesuaian Masuk' : 'Manual'),
+        u.raw_material_name,
+        u.product_name ?? '-',
+        `${u.qty_used} ${u.unit}`,
+        formatIdr(u.unit_cost_idr),
+        formatIdr(u.total_cost_idr),
+        formatIdr(u.reject_cost_idr),
+        u.created_by_name,
+      ]);
+      const totCost = filtered.reduce((s, u) => s + u.total_cost_idr, 0);
+      const totRej = filtered.reduce((s, u) => s + u.reject_cost_idr, 0);
+      if (rows.length > 0) {
+        rows.push(['TOTAL', `${filtered.length} catatan`, '-', '-', '-', '-', formatIdr(totCost), formatIdr(totRej), '-']);
+      }
+      sheets.push({
+        id: cat.id,
+        sheetName: cat.sheetName,
+        title: cat.label,
+        headers: [
+          'Tanggal',
+          'Ref / Batch',
+          'Bahan Baku',
+          'Produk Kue',
+          'Qty Pakai',
+          'Harga / Unit',
+          'Biaya Pakai (Rp)',
+          'Biaya Reject (Rp)',
+          'PIC',
         ],
         rows,
       });
@@ -4629,7 +6053,7 @@ export class CheeseOpsStore {
   async outletReceiveShipment(
     ctx: AuthenticatedContext,
     shipmentId: string,
-    receivedByName: string,
+    receivedByName?: string,
     notes?: string | null
   ): Promise<Shipment> {
     const outletId = this.resolveScopedOutletId(ctx);
@@ -4647,10 +6071,14 @@ export class CheeseOpsStore {
         );
       }
 
+      const outlet = this.outlets.get(outletId);
+      const autoReceiver = outlet ? `${outlet.name} (${ctx.fullName})` : ctx.fullName;
+      const finalReceiver = receivedByName?.trim() || autoReceiver;
+
       const now = new Date().toISOString();
       shipment.status = 'delivered';
       shipment.delivered_at = now;
-      shipment.received_by_name = receivedByName.trim();
+      shipment.received_by_name = finalReceiver;
       if (notes?.trim()) {
         shipment.additional_notes = shipment.additional_notes
           ? `${shipment.additional_notes} | Terima Cabang: ${notes.trim()}`
@@ -4670,6 +6098,156 @@ export class CheeseOpsStore {
       );
       return this.buildShipment(ctx, shipment);
     });
+  }
+
+  async recordOutletStockOpname(
+    ctx: AuthenticatedContext,
+    input: {
+      business_date: string;
+      notes?: string | null;
+      items: Array<{ product_id: string; physical_qty: number }>;
+    },
+    idempotencyKey?: string
+  ): Promise<{
+    so_ref: string;
+    outlet_code: string;
+    adjusted_count: number;
+    movements: OutletInventoryMovement[];
+  }> {
+    const outletId = this.resolveScopedOutletId(ctx);
+    const outlet = this.outlets.get(outletId)!;
+    const lockKeys = [
+      ...input.items.map((i) => `outlet_stock:${outletId}:${i.product_id}`),
+    ];
+    if (idempotencyKey) lockKeys.push(`idem:${ctx.userId}:${idempotencyKey}`);
+
+    return this.locks.withLocks(lockKeys, () => {
+      const cached = this.checkIdempotency<{
+        so_ref: string;
+        outlet_code: string;
+        adjusted_count: number;
+        movements: OutletInventoryMovement[];
+      }>(ctx.userId, idempotencyKey);
+      if (cached) return cached;
+
+      const seqKey = `SO:${outletId}:${input.business_date}`;
+      const seq = (this.counters.get(seqKey) ?? 0) + 1;
+      this.counters.set(seqKey, seq);
+      const soRef = `SO/${outlet.code}/${input.business_date.replace(/-/g, '')}/${String(seq).padStart(3, '0')}`;
+      const now = new Date().toISOString();
+
+      const created: OutletInventoryMovement[] = [];
+      for (const item of input.items) {
+        const prod = this.products.get(item.product_id);
+        if (!prod) throw new DomainError(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan');
+        const systemQty = this.getOutletProductOnHand(outletId, prod.id);
+        const physicalQty = roundQty(item.physical_qty);
+        const diff = roundQty(physicalQty - systemQty);
+        if (diff === 0) continue;
+
+        const mType: OutletMovementType = diff > 0 ? 'adjustment_in' : 'stock_loss';
+        const noteSuffix = input.notes?.trim() ? ` · Catatan: ${input.notes.trim()}` : '';
+        const mov: OutletInventoryMovement = {
+          id: crypto.randomUUID(),
+          outlet_id: outletId,
+          outlet_code: outlet.code,
+          outlet_name: outlet.name,
+          product_id: prod.id,
+          product_name: prod.name,
+          product_sku: prod.sku,
+          movement_type: mType,
+          qty_delta: diff,
+          unit_snapshot: prod.base_unit,
+          business_date: input.business_date,
+          source_ref: soRef,
+          reason: `Stock Opname (SO): Sistem ${systemQty} -> Fisik ${physicalQty}${noteSuffix}`,
+          created_at: now,
+          created_by: ctx.userId,
+          created_by_name: ctx.fullName,
+        };
+        this.outletMovements.push(Object.freeze(mov));
+        created.push(mov);
+      }
+
+      this.appendAudit(
+        ctx,
+        'outlet_stock_opname',
+        'outlet_inventory_movements',
+        soRef,
+        null,
+        {
+          outlet_code: outlet.code,
+          so_ref: soRef,
+          checked_skus: input.items.length,
+          adjusted_skus: created.length,
+        },
+        input.notes?.trim() || `Stock Opname cabang ${outlet.code}`
+      );
+
+      const response = {
+        so_ref: soRef,
+        outlet_code: outlet.code,
+        adjusted_count: created.length,
+        movements: created,
+      };
+      this.saveIdempotency(ctx.userId, idempotencyKey, 'outlet_stock_opname', response);
+      return response;
+    });
+  }
+
+  listBranchNonSaleLosses(
+    ctx: AuthenticatedContext,
+    params: {
+      outletId?: string;
+      movementType?: OutletMovementType | '';
+      search?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      page?: number;
+      pageSize?: number;
+    }
+  ): PaginatedResponse<OutletInventoryMovement> {
+    this.requirePerm(ctx, 'branches:monitor');
+    const nonSaleTypes = new Set<OutletMovementType>([
+      'waste_damage',
+      'stock_loss',
+      'internal_use',
+      'other_out',
+    ]);
+    const q = (params.search ?? '').trim().toLowerCase();
+    let list = this.outletMovements
+      .filter((m) => nonSaleTypes.has(m.movement_type))
+      .map((m) => {
+        const out = this.outlets.get(m.outlet_id);
+        const prod = this.products.get(m.product_id);
+        const creator = this.users.get(m.created_by);
+        return {
+          ...m,
+          outlet_code: out?.code ?? m.outlet_code ?? '???',
+          outlet_name: out?.name ?? m.outlet_name ?? 'Cabang',
+          product_name: prod?.name ?? m.product_name ?? 'Produk',
+          product_sku: prod?.sku ?? m.product_sku ?? null,
+          created_by_name: creator?.full_name ?? m.created_by_name ?? 'Staf Cabang',
+          created_by_role: creator ? creator.roles.map((r) => ROLE_LABELS[r]).join(', ') : 'Cabang / Toko',
+        };
+      });
+
+    if (params.outletId) list = list.filter((m) => m.outlet_id === params.outletId);
+    if (params.movementType) list = list.filter((m) => m.movement_type === params.movementType);
+    if (params.dateFrom) list = list.filter((m) => m.business_date >= params.dateFrom!);
+    if (params.dateTo) list = list.filter((m) => m.business_date <= params.dateTo!);
+    if (q) {
+      list = list.filter(
+        (m) =>
+          (m.product_name ?? '').toLowerCase().includes(q) ||
+          (m.outlet_name ?? '').toLowerCase().includes(q) ||
+          (m.outlet_code ?? '').toLowerCase().includes(q) ||
+          (m.reason ?? '').toLowerCase().includes(q) ||
+          (m.source_ref ?? '').toLowerCase().includes(q)
+      );
+    }
+    list.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return this.paginate(list, params.page, params.pageSize);
   }
 
   getMasterBranchOverview(
@@ -5193,6 +6771,9 @@ export class CheeseOpsStore {
       outlet_code: outlet?.code ?? null,
       outlet_name: outlet?.name ?? null,
       is_active: u.is_active,
+      approval_status: u.approval_status ?? 'approved',
+      requested_role: u.requested_role ?? null,
+      rejection_reason: u.rejection_reason ?? null,
       roles: [...u.roles],
       mfa_enabled: u.mfa_enabled,
       is_online: isOnline ?? false,
@@ -5200,6 +6781,1764 @@ export class CheeseOpsStore {
       created_at: u.created_at,
       updated_at: u.updated_at,
     };
+  }
+
+  // =========================================================================
+  // COURIER / PENGIRIM MASTER LIST (Dropdown Surat Jalan, diatur di Pengaturan)
+  // =========================================================================
+  listCouriers(_ctx: AuthenticatedContext, includeInactive = false): CourierSender[] {
+    return Array.from(this.couriers.values())
+      .filter((c) => includeInactive || c.is_active)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  createCourier(
+    ctx: AuthenticatedContext,
+    input: { name: string; phone?: string | null; vehicle?: string | null; notes?: string | null }
+  ): CourierSender {
+    this.requirePerm(ctx, 'settings:manage');
+    const cleanName = input.name.trim();
+    const dup = Array.from(this.couriers.values()).find(
+      (c) => c.name.toLowerCase() === cleanName.toLowerCase()
+    );
+    if (dup) {
+      throw new DomainError(409, 'COURIER_EXISTS', `Nama pengirim "${cleanName}" sudah terdaftar.`);
+    }
+    const now = new Date().toISOString();
+    const courier: CourierSender = {
+      id: crypto.randomUUID(),
+      name: cleanName,
+      phone: input.phone?.trim() || null,
+      vehicle: input.vehicle?.trim() || null,
+      notes: input.notes?.trim() || null,
+      is_active: true,
+      created_at: now,
+      updated_at: now,
+    };
+    this.couriers.set(courier.id, courier);
+    this.appendAudit(ctx, 'create_courier', 'couriers', courier.id, null, { name: courier.name }, null);
+    return courier;
+  }
+
+  updateCourier(
+    ctx: AuthenticatedContext,
+    id: string,
+    input: {
+      name?: string;
+      phone?: string | null;
+      vehicle?: string | null;
+      notes?: string | null;
+      is_active?: boolean;
+    }
+  ): CourierSender {
+    this.requirePerm(ctx, 'settings:manage');
+    const existing = this.couriers.get(id);
+    if (!existing) {
+      throw new DomainError(404, 'COURIER_NOT_FOUND', 'Data pengirim tidak ditemukan.');
+    }
+    const before = { ...existing };
+    if (input.name !== undefined) existing.name = input.name.trim();
+    if (input.phone !== undefined) existing.phone = input.phone?.trim() || null;
+    if (input.vehicle !== undefined) existing.vehicle = input.vehicle?.trim() || null;
+    if (input.notes !== undefined) existing.notes = input.notes?.trim() || null;
+    if (input.is_active !== undefined) existing.is_active = input.is_active;
+    existing.updated_at = new Date().toISOString();
+    this.appendAudit(ctx, 'update_courier', 'couriers', id, before, { ...existing }, null);
+    return { ...existing };
+  }
+
+  deleteCourier(ctx: AuthenticatedContext, id: string): { deleted: boolean; name: string } {
+    this.requirePerm(ctx, 'settings:manage');
+    const existing = this.couriers.get(id);
+    if (!existing) {
+      throw new DomainError(404, 'COURIER_NOT_FOUND', 'Data pengirim tidak ditemukan.');
+    }
+    this.couriers.delete(id);
+    this.appendAudit(ctx, 'delete_courier', 'couriers', id, { name: existing.name }, null, null);
+    return { deleted: true, name: existing.name };
+  }
+
+  // =========================================================================
+  // RAW MATERIALS, MOVING AVERAGE COST (IDR), RECIPES (BOM) & COST REPORTS
+  // =========================================================================
+  private recalculateRawMaterialFifo(matId: string): void {
+    const mat = this.rawMaterials.get(matId);
+    if (!mat) return;
+
+    type ReplayEvent =
+      | { kind: 'purchase'; date: string; createdAt: string; order: number; ref: RawMaterialPurchase }
+      | { kind: 'usage'; date: string; createdAt: string; order: number; ref: RawMaterialUsage };
+
+    const events: ReplayEvent[] = [];
+    for (const p of this.rawMaterialPurchases) {
+      if (p.raw_material_id === matId) {
+        events.push({ kind: 'purchase', date: p.purchase_date, createdAt: p.created_at, order: 0, ref: p });
+      }
+    }
+    for (const u of this.rawMaterialUsages) {
+      if (u.raw_material_id === matId) {
+        events.push({ kind: 'usage', date: u.usage_date, createdAt: u.created_at, order: 1, ref: u });
+      }
+    }
+
+    // Chronological FIFO order: date ASC, purchases before usages on exact same date if timestamp equal
+    events.sort(
+      (a, b) =>
+        a.date.localeCompare(b.date) ||
+        a.createdAt.localeCompare(b.createdAt) ||
+        a.order - b.order
+    );
+
+    const lots: Array<{
+      purchase_id: string;
+      purchase_no: string;
+      purchase_date: string;
+      supplier_name: string | null;
+      unit_cost_idr: number;
+      initial_qty: number;
+      remaining_qty: number;
+      purchaseRef?: RawMaterialPurchase;
+    }> = [];
+
+    let deficitQty = 0;
+    let lastKnownUnitCost = mat.avg_unit_cost > 0 ? mat.avg_unit_cost : 0;
+
+    for (const ev of events) {
+      if (ev.kind === 'purchase') {
+        const p = ev.ref;
+        const unitCost = p.qty > 0 ? Math.round((p.total_cost_idr / p.qty) * 100) / 100 : 0;
+        p.unit_cost_idr = unitCost;
+        lastKnownUnitCost = unitCost;
+
+        let netQty = roundQty(p.qty);
+        if (deficitQty > 0) {
+          const cover = Math.min(deficitQty, netQty);
+          deficitQty = roundQty(deficitQty - cover);
+          netQty = roundQty(netQty - cover);
+        }
+
+        lots.push({
+          purchase_id: p.id,
+          purchase_no: p.purchase_no,
+          purchase_date: p.purchase_date,
+          supplier_name: p.supplier_name,
+          unit_cost_idr: unitCost,
+          initial_qty: roundQty(p.qty),
+          remaining_qty: netQty,
+          purchaseRef: p,
+        });
+
+        const curOpenQty = lots.reduce((s, l) => s + l.remaining_qty, 0);
+        const curOpenVal = lots.reduce((s, l) => s + l.remaining_qty * l.unit_cost_idr, 0);
+        p.avg_cost_after_idr =
+          curOpenQty > 0 ? Math.round((curOpenVal / curOpenQty) * 100) / 100 : unitCost;
+      } else {
+        const u = ev.ref;
+        if (u.qty_used < 0) {
+          // Inflow (adjustment_in or so_surplus)
+          const inQty = roundQty(-u.qty_used);
+          const firstOpen = lots.find((l) => l.remaining_qty > 0);
+          const refCost = firstOpen?.unit_cost_idr ?? lastKnownUnitCost;
+          let netQty = inQty;
+          if (deficitQty > 0) {
+            const cover = Math.min(deficitQty, netQty);
+            deficitQty = roundQty(deficitQty - cover);
+            netQty = roundQty(netQty - cover);
+          }
+          if (netQty > 0) {
+            lots.push({
+              purchase_id: u.id,
+              purchase_no: u.usage_type === 'so_surplus' ? 'SO-SURPLUS' : 'ADJ-IN',
+              purchase_date: u.usage_date,
+              supplier_name: u.usage_type === 'so_surplus' ? 'Surplus Stock Opname' : 'Koreksi Masuk',
+              unit_cost_idr: refCost,
+              initial_qty: inQty,
+              remaining_qty: netQty,
+            });
+          }
+          const inVal = Math.round(inQty * refCost);
+          u.unit_cost_idr = refCost;
+          if (u.usage_type === 'so_surplus') {
+            u.total_cost_idr = 0;
+            u.reject_cost_idr = 0;
+            u.so_variance_idr = inVal;
+          } else {
+            u.total_cost_idr = -inVal;
+            u.reject_cost_idr = 0;
+            u.so_variance_idr = 0;
+          }
+          u.fifo_breakdown = `+${inQty.toLocaleString('id-ID')} ${u.unit} @ ${formatIdr(refCost)}`;
+        } else if (u.qty_used > 0) {
+          // Outflow: consume OLDEST FIFO lots first!
+          let need = roundQty(u.qty_used);
+          let costSum = 0;
+          const parts: string[] = [];
+
+          for (const lot of lots) {
+            if (need <= 0) break;
+            if (lot.remaining_qty <= 0) continue;
+            const take = roundQty(Math.min(lot.remaining_qty, need));
+            lot.remaining_qty = roundQty(lot.remaining_qty - take);
+            need = roundQty(need - take);
+            costSum += take * lot.unit_cost_idr;
+            parts.push(`${take.toLocaleString('id-ID')} ${u.unit} @ ${formatIdr(lot.unit_cost_idr)}`);
+          }
+
+          if (need > 0) {
+            deficitQty = roundQty(deficitQty + need);
+            costSum += need * lastKnownUnitCost;
+            parts.push(`${need.toLocaleString('id-ID')} ${u.unit} @ ${formatIdr(lastKnownUnitCost)} (minus)`);
+          }
+
+          const totalCost = Math.round(costSum);
+          const effUnit = u.qty_used > 0 ? Math.round((costSum / u.qty_used) * 100) / 100 : lastKnownUnitCost;
+          u.unit_cost_idr = effUnit;
+          u.fifo_breakdown = parts.join(' + ');
+
+          if (u.usage_type === 'so_loss') {
+            u.total_cost_idr = 0;
+            u.reject_cost_idr = 0;
+            u.so_variance_idr = -totalCost;
+          } else if (u.usage_type === 'waste') {
+            u.total_cost_idr = totalCost;
+            u.reject_cost_idr = totalCost;
+            u.so_variance_idr = 0;
+          } else {
+            const shareTotal = u.good_qty_share + u.reject_qty_share;
+            const rejectRatio = shareTotal > 0 ? u.reject_qty_share / shareTotal : 0;
+            u.total_cost_idr = totalCost;
+            u.reject_cost_idr = Math.round(totalCost * rejectRatio);
+            u.so_variance_idr = 0;
+          }
+        }
+      }
+    }
+
+    // Sync purchase remaining_qty snapshots & build active open FIFO lots
+    for (const lot of lots) {
+      if (lot.purchaseRef) {
+        lot.purchaseRef.remaining_qty = roundQty(lot.remaining_qty);
+      }
+    }
+
+    const openLots: RawMaterialFifoLot[] = lots
+      .filter((l) => l.remaining_qty > 0)
+      .map((l) => ({
+        purchase_id: l.purchase_id,
+        purchase_no: l.purchase_no,
+        purchase_date: l.purchase_date,
+        supplier_name: l.supplier_name,
+        unit_cost_idr: l.unit_cost_idr,
+        initial_qty: l.initial_qty,
+        remaining_qty: roundQty(l.remaining_qty),
+        remaining_value_idr: Math.round(l.remaining_qty * l.unit_cost_idr),
+      }));
+
+    const openQty = roundQty(openLots.reduce((s, l) => s + l.remaining_qty, 0));
+    const currentStock = roundQty(openQty - deficitQty);
+    const openValue = openLots.reduce((s, l) => s + l.remaining_value_idr, 0);
+    const stockValue = openValue - Math.round(deficitQty * lastKnownUnitCost);
+    const nextFifoCost = openLots[0]?.unit_cost_idr ?? lastKnownUnitCost;
+    const effAvg =
+      currentStock > 0 ? Math.round((stockValue / currentStock) * 100) / 100 : lastKnownUnitCost;
+
+    mat.current_stock = currentStock;
+    mat.avg_unit_cost = effAvg;
+    this.rawMaterialFifoLots.set(matId, openLots);
+    this.rawMaterialStockValue.set(matId, stockValue);
+    this.rawMaterialFifoNextCost.set(matId, nextFifoCost);
+  }
+
+  private buildRawMaterial(m: {
+    id: string;
+    code: string;
+    name: string;
+    category: string;
+    unit: RawMaterialUnit;
+    current_stock: number;
+    minimum_stock: number;
+    avg_unit_cost: number;
+    is_active: boolean;
+    created_by: string;
+    updated_by?: string | null;
+    created_at: string;
+    updated_at: string;
+  }): RawMaterial {
+    const creator = this.users.get(m.created_by);
+    const updater = m.updated_by ? this.users.get(m.updated_by) : undefined;
+    const lots = this.rawMaterialFifoLots.get(m.id) ?? [];
+    const stockVal = this.rawMaterialStockValue.has(m.id)
+      ? this.rawMaterialStockValue.get(m.id)!
+      : Math.round(m.current_stock * m.avg_unit_cost);
+    const nextCost = this.rawMaterialFifoNextCost.get(m.id) ?? m.avg_unit_cost;
+    return {
+      id: m.id,
+      code: m.code,
+      name: m.name,
+      category: m.category,
+      unit: m.unit,
+      current_stock: roundQty(m.current_stock),
+      minimum_stock: roundQty(m.minimum_stock),
+      avg_unit_cost: Math.round(m.avg_unit_cost * 100) / 100,
+      fifo_next_unit_cost: Math.round(nextCost * 100) / 100,
+      stock_value_idr: stockVal,
+      fifo_lots: lots,
+      status: computeRawMaterialStatus(m.current_stock, m.minimum_stock),
+      is_active: m.is_active,
+      created_by_name: creator?.full_name ?? 'Sistem',
+      updated_by_name: updater?.full_name ?? null,
+      created_at: m.created_at,
+      updated_at: m.updated_at,
+    };
+  }
+
+  private applyProductionMaterialConsumption(
+    ctx: AuthenticatedContext,
+    batch: InternalBatch,
+    batchItems: ProductionBatchItem[],
+    overrides?: Array<{ raw_material_id: string; qty_used: number; notes?: string | null }>
+  ): string[] {
+    const warnings: string[] = [];
+    const overrideMap = new Map<string, { qty_used: number; notes?: string | null }>();
+    for (const ov of overrides ?? []) {
+      overrideMap.set(ov.raw_material_id, { qty_used: roundQty(ov.qty_used), notes: ov.notes });
+    }
+
+    // Aggregate recipe consumption per raw_material_id across all products in the batch
+    const agg = new Map<
+      string,
+      {
+        qty_expected: number;
+        good_qty_share: number;
+        reject_qty_share: number;
+        product_ids: Set<string>;
+        product_names: Set<string>;
+      }
+    >();
+
+    for (const bi of batchItems) {
+      const totalOutput = roundQty(bi.good_qty + bi.reject_qty);
+      if (totalOutput <= 0) continue;
+      const recipe = this.productRecipes.get(bi.product_id) ?? [];
+      const prod = this.products.get(bi.product_id);
+      for (const r of recipe) {
+        const expected = roundQty(totalOutput * r.qty_per_unit);
+        const goodShare = roundQty(bi.good_qty * r.qty_per_unit);
+        const rejShare = roundQty(bi.reject_qty * r.qty_per_unit);
+        const cur = agg.get(r.raw_material_id) ?? {
+          qty_expected: 0,
+          good_qty_share: 0,
+          reject_qty_share: 0,
+          product_ids: new Set<string>(),
+          product_names: new Set<string>(),
+        };
+        cur.qty_expected = roundQty(cur.qty_expected + expected);
+        cur.good_qty_share = roundQty(cur.good_qty_share + goodShare);
+        cur.reject_qty_share = roundQty(cur.reject_qty_share + rejShare);
+        cur.product_ids.add(bi.product_id);
+        cur.product_names.add(prod?.name ?? 'Produk');
+        agg.set(r.raw_material_id, cur);
+      }
+    }
+
+    // Also include any manual override material not originally in the recipe
+    for (const [matId, ov] of overrideMap.entries()) {
+      if (!agg.has(matId) && ov.qty_used > 0) {
+        agg.set(matId, {
+          qty_expected: ov.qty_used,
+          good_qty_share: ov.qty_used,
+          reject_qty_share: 0,
+          product_ids: new Set<string>(batchItems.map((b) => b.product_id)),
+          product_names: new Set<string>(batchItems.map((b) => this.products.get(b.product_id)?.name ?? 'Produk')),
+        });
+      }
+    }
+
+    const now = new Date().toISOString();
+    const creatorName = this.users.get(ctx.userId)?.full_name ?? ctx.fullName;
+
+    for (const [matId, info] of agg.entries()) {
+      const mat = this.rawMaterials.get(matId);
+      if (!mat) continue;
+
+      const ov = overrideMap.get(matId);
+      const actualQty = ov !== undefined ? roundQty(ov.qty_used) : info.qty_expected;
+      if (actualQty <= 0) continue;
+
+      const totalShare = info.good_qty_share + info.reject_qty_share;
+      const rejectRatio = totalShare > 0 ? info.reject_qty_share / totalShare : 0;
+      const rejectQtyActual = roundQty(actualQty * rejectRatio);
+      const goodQtyActual = roundQty(actualQty - rejectQtyActual);
+
+      const unitCost = mat.avg_unit_cost;
+      const totalCostIdr = Math.round(actualQty * unitCost);
+      const rejectCostIdr = Math.round(totalCostIdr * rejectRatio);
+
+      // Deduct stock via deterministic FIFO replay (allows going negative with warning so kitchen never blocks)
+      const isAdjusted = ov !== undefined && Math.abs(ov.qty_used - info.qty_expected) > 0.001;
+      const prodNames = Array.from(info.product_names).join(', ');
+      const firstProdId = Array.from(info.product_ids)[0] ?? null;
+
+      this.rawMaterialUsages.push({
+        id: crypto.randomUUID(),
+        usage_date: batch.production_date,
+        usage_type: isAdjusted ? 'production_adjusted' : 'production_auto',
+        production_batch_id: batch.id,
+        batch_no: batch.batch_no,
+        product_id: firstProdId,
+        product_name: prodNames || null,
+        raw_material_id: mat.id,
+        raw_material_code: mat.code,
+        raw_material_name: mat.name,
+        unit: mat.unit,
+        qty_used: actualQty,
+        good_qty_share: goodQtyActual,
+        reject_qty_share: rejectQtyActual,
+        unit_cost_idr: unitCost,
+        total_cost_idr: totalCostIdr,
+        reject_cost_idr: rejectCostIdr,
+        so_variance_idr: 0,
+        notes:
+          ov?.notes?.trim() ||
+          (isAdjusted
+            ? `Realisasi dapur disesuaikan (resep: ${info.qty_expected} ${mat.unit})`
+            : `Otomatis ditarik FIFO dari resep ${batch.batch_no}`),
+        created_by: ctx.userId,
+        created_by_name: creatorName,
+        created_at: now,
+      });
+
+      this.recalculateRawMaterialFifo(mat.id);
+      mat.updated_at = now;
+
+      const nextStatus = computeRawMaterialStatus(mat.current_stock, mat.minimum_stock);
+      if (nextStatus === 'MINUS') {
+        warnings.push(
+          `Stok bahan baku ${mat.name} menjadi MINUS (${mat.current_stock} ${mat.unit}). Segera catat pembelian / opname.`
+        );
+      } else if (nextStatus === 'HABIS' || nextStatus === 'MENIPIS') {
+        warnings.push(
+          `Stok bahan baku ${mat.name} ${nextStatus} (sisa ${mat.current_stock} ${mat.unit}, batas aman ${mat.minimum_stock} ${mat.unit}).`
+        );
+      }
+    }
+
+    return warnings;
+  }
+
+  private reverseProductionMaterialConsumption(batchId: string): void {
+    const keep: RawMaterialUsage[] = [];
+    const affectedMats = new Set<string>();
+    const now = new Date().toISOString();
+    for (const u of this.rawMaterialUsages) {
+      if (u.production_batch_id === batchId) {
+        affectedMats.add(u.raw_material_id);
+      } else {
+        keep.push(u);
+      }
+    }
+    this.rawMaterialUsages = keep;
+    for (const matId of affectedMats) {
+      this.recalculateRawMaterialFifo(matId);
+      const mat = this.rawMaterials.get(matId);
+      if (mat) mat.updated_at = now;
+    }
+  }
+
+  listRawMaterials(
+    _ctx: AuthenticatedContext,
+    params?: { search?: string; category?: string; status?: string; includeInactive?: boolean }
+  ): {
+    data: RawMaterial[];
+    categories: string[];
+    kpis: {
+      total_materials: number;
+      total_stock_value_idr: number;
+      low_count: number;
+      minus_or_empty_count: number;
+    };
+  } {
+    const allBuilt = Array.from(this.rawMaterials.values())
+      .filter((m) => params?.includeInactive || m.is_active)
+      .map((m) => this.buildRawMaterial(m))
+      .sort((a, b) => a.code.localeCompare(b.code));
+
+    const categories = Array.from(
+      new Set([
+        ...(this.settings.raw_material_categories ?? []),
+        ...allBuilt.map((m) => m.category),
+      ])
+    ).sort();
+
+    let filtered = allBuilt;
+    if (params?.search?.trim()) {
+      const q = params.search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (m) =>
+          m.code.toLowerCase().includes(q) ||
+          m.name.toLowerCase().includes(q) ||
+          m.category.toLowerCase().includes(q)
+      );
+    }
+    if (params?.category?.trim()) {
+      filtered = filtered.filter((m) => m.category === params.category);
+    }
+    if (params?.status?.trim()) {
+      filtered = filtered.filter((m) => m.status === params.status);
+    }
+
+    return {
+      data: filtered,
+      categories,
+      kpis: {
+        total_materials: allBuilt.length,
+        total_stock_value_idr: allBuilt.reduce((s, m) => s + Math.max(0, m.stock_value_idr), 0),
+        low_count: allBuilt.filter((m) => m.status === 'MENIPIS').length,
+        minus_or_empty_count: allBuilt.filter((m) => m.status === 'HABIS' || m.status === 'MINUS').length,
+      },
+    };
+  }
+
+  createRawMaterial(
+    ctx: AuthenticatedContext,
+    input: {
+      code: string;
+      name: string;
+      category: string;
+      unit: RawMaterialUnit;
+      minimum_stock: number;
+      opening_stock?: number;
+      opening_total_cost_idr?: number;
+    }
+  ): RawMaterial {
+    if (!hasPermission(ctx.roles, 'products:write') && !hasPermission(ctx.roles, 'inventory:adjust')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Role Anda tidak memiliki izin menambah master bahan baku.');
+    }
+    const cleanCode = input.code.trim().toUpperCase();
+    const dupCode = Array.from(this.rawMaterials.values()).find((m) => m.code.toUpperCase() === cleanCode);
+    if (dupCode) {
+      throw new DomainError(409, 'RAW_MATERIAL_CODE_EXISTS', `Kode bahan baku ${cleanCode} sudah digunakan.`);
+    }
+    const cleanName = input.name.trim().replace(/\s+/g, ' ');
+    const normName = cleanName.toLowerCase();
+    const dupName = Array.from(this.rawMaterials.values()).find(
+      (m) => m.name.trim().replace(/\s+/g, ' ').toLowerCase() === normName
+    );
+    if (dupName) {
+      throw new DomainError(
+        409,
+        'DUPLICATE_RAW_MATERIAL_NAME',
+        `Nama bahan baku "${cleanName}" sudah terdaftar (${dupName.code})! Tidak boleh ada nama bahan baku ganda.`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const openQty = roundQty(input.opening_stock ?? 0);
+    const openCost = Math.max(0, Math.round(input.opening_total_cost_idr ?? 0));
+    const avgCost = openQty > 0 && openCost > 0 ? Math.round((openCost / openQty) * 100) / 100 : 0;
+
+    const id = crypto.randomUUID();
+    const mat = {
+      id,
+      code: cleanCode,
+      name: input.name.trim(),
+      category: input.category.trim(),
+      unit: input.unit,
+      current_stock: openQty,
+      minimum_stock: roundQty(input.minimum_stock),
+      avg_unit_cost: avgCost,
+      is_active: true,
+      created_by: ctx.userId,
+      updated_by: null,
+      created_at: now,
+      updated_at: now,
+    };
+    this.rawMaterials.set(id, mat);
+
+    if (openQty > 0 && openCost > 0) {
+      const today = getJakartaDateParts().isoDate;
+      const seq = (this.counters.get(`BBL:${today}`) ?? 0) + 1;
+      this.counters.set(`BBL:${today}`, seq);
+      this.rawMaterialPurchases.push({
+        id: crypto.randomUUID(),
+        purchase_no: `BBL/${today.replace(/-/g, '')}/${String(seq).padStart(3, '0')}`,
+        raw_material_id: id,
+        raw_material_code: mat.code,
+        raw_material_name: mat.name,
+        unit: mat.unit,
+        purchase_date: today,
+        supplier_name: 'Saldo Awal Bahan Baku',
+        qty: openQty,
+        remaining_qty: openQty,
+        total_cost_idr: openCost,
+        unit_cost_idr: avgCost,
+        avg_cost_after_idr: avgCost,
+        notes: 'Stok & valuasi awal saat pendaftaran bahan baku',
+        pic_name: ctx.fullName,
+        created_by: ctx.userId,
+        created_by_name: ctx.fullName,
+        created_at: now,
+      });
+    }
+    this.recalculateRawMaterialFifo(id);
+
+    this.appendAudit(ctx, 'create_raw_material', 'raw_materials', id, null, { code: cleanCode, name: mat.name }, null);
+    return this.buildRawMaterial(mat);
+  }
+
+  updateRawMaterial(
+    ctx: AuthenticatedContext,
+    id: string,
+    input: {
+      name?: string;
+      category?: string;
+      unit?: RawMaterialUnit;
+      minimum_stock?: number;
+      is_active?: boolean;
+    }
+  ): RawMaterial {
+    if (!hasPermission(ctx.roles, 'products:write') && !hasPermission(ctx.roles, 'inventory:adjust')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Role Anda tidak memiliki izin mengubah master bahan baku.');
+    }
+    const mat = this.rawMaterials.get(id);
+    if (!mat) throw new DomainError(404, 'RAW_MATERIAL_NOT_FOUND', 'Bahan baku tidak ditemukan.');
+    const before = { name: mat.name, category: mat.category, minimum_stock: mat.minimum_stock, is_active: mat.is_active };
+    if (input.name !== undefined) {
+      const cleanName = input.name.trim().replace(/\s+/g, ' ');
+      const normName = cleanName.toLowerCase();
+      const dupName = Array.from(this.rawMaterials.values()).find(
+        (m) => m.id !== id && m.name.trim().replace(/\s+/g, ' ').toLowerCase() === normName
+      );
+      if (dupName) {
+        throw new DomainError(
+          409,
+          'DUPLICATE_RAW_MATERIAL_NAME',
+          `Nama bahan baku "${cleanName}" sudah terdaftar (${dupName.code})! Tidak boleh ada nama bahan baku ganda.`
+        );
+      }
+      mat.name = cleanName;
+    }
+    if (input.category !== undefined) mat.category = input.category.trim();
+    if (input.unit !== undefined) mat.unit = input.unit;
+    if (input.minimum_stock !== undefined) mat.minimum_stock = roundQty(input.minimum_stock);
+    if (input.is_active !== undefined) mat.is_active = input.is_active;
+    mat.updated_by = ctx.userId;
+    mat.updated_at = new Date().toISOString();
+    this.appendAudit(ctx, 'update_raw_material', 'raw_materials', id, before, { ...input }, null);
+    return this.buildRawMaterial(mat);
+  }
+
+  recordRawMaterialPurchase(
+    ctx: AuthenticatedContext,
+    input: {
+      raw_material_id: string;
+      purchase_date: string;
+      supplier_name?: string | null;
+      qty: number;
+      total_cost_idr: number;
+      notes?: string | null;
+    }
+  ): { purchase: RawMaterialPurchase; material: RawMaterial } {
+    if (!hasPermission(ctx.roles, 'inventory:adjust') && !hasPermission(ctx.roles, 'products:write')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Role Anda tidak memiliki izin mencatat pembelian bahan baku.');
+    }
+    const mat = this.rawMaterials.get(input.raw_material_id);
+    if (!mat) throw new DomainError(404, 'RAW_MATERIAL_NOT_FOUND', 'Bahan baku tidak ditemukan.');
+
+    const buyQty = roundQty(input.qty);
+    const totalCost = Math.round(input.total_cost_idr);
+    const buyUnitCost = Math.round((totalCost / buyQty) * 100) / 100;
+    const oldStock = mat.current_stock;
+    const oldAvg = mat.avg_unit_cost;
+    const now = new Date().toISOString();
+
+    const seq = (this.counters.get(`BBL:${input.purchase_date}`) ?? 0) + 1;
+    this.counters.set(`BBL:${input.purchase_date}`, seq);
+    const purchaseNo = `BBL/${input.purchase_date.replace(/-/g, '')}/${String(seq).padStart(3, '0')}`;
+
+    const purchase: RawMaterialPurchase = {
+      id: crypto.randomUUID(),
+      purchase_no: purchaseNo,
+      raw_material_id: mat.id,
+      raw_material_code: mat.code,
+      raw_material_name: mat.name,
+      unit: mat.unit,
+      purchase_date: input.purchase_date,
+      supplier_name: input.supplier_name?.trim() || null,
+      qty: buyQty,
+      remaining_qty: buyQty,
+      total_cost_idr: totalCost,
+      unit_cost_idr: buyUnitCost,
+      avg_cost_after_idr: buyUnitCost,
+      notes: input.notes?.trim() || null,
+      pic_name: ctx.fullName,
+      created_by: ctx.userId,
+      created_by_name: ctx.fullName,
+      created_at: now,
+    };
+    this.rawMaterialPurchases.push(purchase);
+    this.recalculateRawMaterialFifo(mat.id);
+    mat.updated_by = ctx.userId;
+    mat.updated_at = now;
+
+    this.appendAudit(
+      ctx,
+      'record_raw_material_purchase',
+      'raw_materials',
+      mat.id,
+      { stock: oldStock, avg_unit_cost: oldAvg },
+      { stock: mat.current_stock, avg_unit_cost: mat.avg_unit_cost, purchase_no: purchaseNo, total_cost_idr: totalCost },
+      input.notes ?? null
+    );
+
+    return { purchase, material: this.buildRawMaterial(mat) };
+  }
+
+  recordRawMaterialPurchaseBatch(
+    ctx: AuthenticatedContext,
+    input: {
+      purchase_date: string;
+      supplier_name?: string | null;
+      notes?: string | null;
+      items: Array<{
+        raw_material_id: string;
+        qty: number;
+        total_cost_idr: number;
+        notes?: string | null;
+      }>;
+    }
+  ): {
+    count: number;
+    total_cost_idr: number;
+    purchases: RawMaterialPurchase[];
+    materials: RawMaterial[];
+  } {
+    if (!hasPermission(ctx.roles, 'products:write') && !hasPermission(ctx.roles, 'inventory:adjust')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Hanya Master, Supervisor, atau Admin yang dapat mencatat pembelian bahan baku.');
+    }
+    if (!input.items.length) {
+      throw new DomainError(400, 'EMPTY_ITEMS', 'Minimal 1 bahan baku wajib diisi.');
+    }
+
+    // Validate all materials exist before mutating state (atomic validation)
+    for (const item of input.items) {
+      if (!this.rawMaterials.has(item.raw_material_id)) {
+        throw new DomainError(404, 'RAW_MATERIAL_NOT_FOUND', 'Salah satu bahan baku tidak ditemukan.');
+      }
+    }
+
+    const purchases: RawMaterialPurchase[] = [];
+    const touchedIds = new Set<string>();
+    let grandTotal = 0;
+
+    for (const item of input.items) {
+      const combinedNote = [input.notes?.trim(), item.notes?.trim()].filter(Boolean).join(' · ') || null;
+      const res = this.recordRawMaterialPurchase(ctx, {
+        raw_material_id: item.raw_material_id,
+        purchase_date: input.purchase_date,
+        supplier_name: input.supplier_name ?? null,
+        qty: item.qty,
+        total_cost_idr: item.total_cost_idr,
+        notes: combinedNote,
+      });
+      purchases.push(res.purchase);
+      touchedIds.add(item.raw_material_id);
+      grandTotal += res.purchase.total_cost_idr;
+    }
+
+    const materials: RawMaterial[] = [];
+    for (const id of touchedIds) {
+      const m = this.rawMaterials.get(id);
+      if (m) materials.push(this.buildRawMaterial(m));
+    }
+
+    return {
+      count: purchases.length,
+      total_cost_idr: grandTotal,
+      purchases,
+      materials,
+    };
+  }
+
+  recordRawMaterialUsage(
+    ctx: AuthenticatedContext,
+    input: {
+      raw_material_id: string;
+      usage_date: string;
+      usage_type: 'manual_out' | 'waste' | 'adjustment_in';
+      qty: number;
+      notes: string;
+    }
+  ): { usage: RawMaterialUsage; material: RawMaterial } {
+    if (
+      !hasPermission(ctx.roles, 'inventory:adjust') &&
+      !hasPermission(ctx.roles, 'production:write')
+    ) {
+      throw new DomainError(403, 'FORBIDDEN', 'Role Anda tidak memiliki izin mencatat pemakaian/penyesuaian bahan baku.');
+    }
+    const mat = this.rawMaterials.get(input.raw_material_id);
+    if (!mat) throw new DomainError(404, 'RAW_MATERIAL_NOT_FOUND', 'Bahan baku tidak ditemukan.');
+
+    const qty = roundQty(input.qty);
+    const isIn = input.usage_type === 'adjustment_in';
+    const signedUsage = isIn ? -qty : qty;
+    const now = new Date().toISOString();
+
+    const usage: RawMaterialUsage = {
+      id: crypto.randomUUID(),
+      usage_date: input.usage_date,
+      usage_type: input.usage_type,
+      production_batch_id: null,
+      batch_no: null,
+      product_id: null,
+      product_name: null,
+      raw_material_id: mat.id,
+      raw_material_code: mat.code,
+      raw_material_name: mat.name,
+      unit: mat.unit,
+      qty_used: signedUsage,
+      good_qty_share: isIn ? 0 : input.usage_type === 'waste' ? 0 : qty,
+      reject_qty_share: input.usage_type === 'waste' ? qty : 0,
+      unit_cost_idr: mat.avg_unit_cost,
+      total_cost_idr: 0,
+      reject_cost_idr: 0,
+      so_variance_idr: 0,
+      notes: input.notes.trim(),
+      created_by: ctx.userId,
+      created_by_name: ctx.fullName,
+      created_at: now,
+    };
+    this.rawMaterialUsages.push(usage);
+    this.recalculateRawMaterialFifo(mat.id);
+    mat.updated_by = ctx.userId;
+    mat.updated_at = now;
+
+    this.appendAudit(
+      ctx,
+      'record_raw_material_usage',
+      'raw_materials',
+      mat.id,
+      null,
+      { usage_type: input.usage_type, qty, total_cost_idr: usage.total_cost_idr },
+      input.notes.trim()
+    );
+
+    return { usage, material: this.buildRawMaterial(mat) };
+  }
+
+  recordRawMaterialStockOpname(
+    ctx: AuthenticatedContext,
+    input: {
+      business_date: string;
+      notes?: string | null;
+      items: Array<{ raw_material_id: string; physical_qty: number }>;
+    }
+  ): {
+    business_date: string;
+    adjusted_count: number;
+    matched_count: number;
+    total_variance_idr: number;
+    results: Array<{
+      raw_material_id: string;
+      code: string;
+      name: string;
+      unit: RawMaterialUnit;
+      system_qty: number;
+      physical_qty: number;
+      diff_qty: number;
+      variance_idr: number;
+      fifo_breakdown: string | null;
+    }>;
+  } {
+    if (
+      !hasPermission(ctx.roles, 'inventory:adjust') &&
+      !hasPermission(ctx.roles, 'production:write')
+    ) {
+      throw new DomainError(403, 'FORBIDDEN', 'Role Anda tidak memiliki izin melakukan Stock Opname bahan baku.');
+    }
+
+    const now = new Date().toISOString();
+    const seq = (this.counters.get(`SO-BB:${input.business_date}`) ?? 0) + 1;
+    this.counters.set(`SO-BB:${input.business_date}`, seq);
+    const soRef = `SO-BB/${input.business_date.replace(/-/g, '')}/${String(seq).padStart(3, '0')}`;
+
+    const results: Array<{
+      raw_material_id: string;
+      code: string;
+      name: string;
+      unit: RawMaterialUnit;
+      system_qty: number;
+      physical_qty: number;
+      diff_qty: number;
+      variance_idr: number;
+      fifo_breakdown: string | null;
+    }> = [];
+    let adjustedCount = 0;
+    let matchedCount = 0;
+    let totalVarianceIdr = 0;
+
+    for (const item of input.items) {
+      const mat = this.rawMaterials.get(item.raw_material_id);
+      if (!mat) {
+        throw new DomainError(404, 'RAW_MATERIAL_NOT_FOUND', 'Salah satu bahan baku pada SO tidak ditemukan.');
+      }
+      const sysQty = roundQty(mat.current_stock);
+      const physQty = roundQty(item.physical_qty);
+      const diffQty = roundQty(physQty - sysQty); // negative = shrinkage/loss, positive = surplus
+
+      if (Math.abs(diffQty) < 0.001) {
+        matchedCount++;
+        results.push({
+          raw_material_id: mat.id,
+          code: mat.code,
+          name: mat.name,
+          unit: mat.unit,
+          system_qty: sysQty,
+          physical_qty: physQty,
+          diff_qty: 0,
+          variance_idr: 0,
+          fifo_breakdown: 'Sesuai sistem',
+        });
+        continue;
+      }
+
+      adjustedCount++;
+      const isLoss = diffQty < 0;
+      const usage: RawMaterialUsage = {
+        id: crypto.randomUUID(),
+        usage_date: input.business_date,
+        usage_type: isLoss ? 'so_loss' : 'so_surplus',
+        production_batch_id: null,
+        batch_no: soRef,
+        product_id: null,
+        product_name: 'Stock Opname (SO)',
+        raw_material_id: mat.id,
+        raw_material_code: mat.code,
+        raw_material_name: mat.name,
+        unit: mat.unit,
+        qty_used: isLoss ? roundQty(-diffQty) : roundQty(-diffQty), // positive for loss (outflow), negative for surplus (inflow)
+        good_qty_share: 0,
+        reject_qty_share: 0,
+        unit_cost_idr: mat.avg_unit_cost,
+        total_cost_idr: 0,
+        reject_cost_idr: 0,
+        so_variance_idr: 0,
+        so_system_qty: sysQty,
+        so_physical_qty: physQty,
+        notes:
+          input.notes?.trim() ||
+          `SO ${soRef}: sistem ${sysQty} ${mat.unit} -> fisik ${physQty} ${mat.unit} (selisih ${diffQty > 0 ? '+' : ''}${diffQty} ${mat.unit})`,
+        created_by: ctx.userId,
+        created_by_name: ctx.fullName,
+        created_at: now,
+      };
+      this.rawMaterialUsages.push(usage);
+      this.recalculateRawMaterialFifo(mat.id);
+      mat.updated_by = ctx.userId;
+      mat.updated_at = now;
+
+      const variance = usage.so_variance_idr ?? 0;
+      totalVarianceIdr += variance;
+
+      results.push({
+        raw_material_id: mat.id,
+        code: mat.code,
+        name: mat.name,
+        unit: mat.unit,
+        system_qty: sysQty,
+        physical_qty: physQty,
+        diff_qty: diffQty,
+        variance_idr: variance,
+        fifo_breakdown: usage.fifo_breakdown ?? null,
+      });
+    }
+
+    this.appendAudit(
+      ctx,
+      'raw_material_stock_opname',
+      'raw_materials',
+      soRef,
+      null,
+      {
+        so_ref: soRef,
+        adjusted_count: adjustedCount,
+        matched_count: matchedCount,
+        total_variance_idr: totalVarianceIdr,
+      },
+      input.notes ?? `Stock Opname Bahan Baku ${soRef}`
+    );
+
+    return {
+      business_date: input.business_date,
+      adjusted_count: adjustedCount,
+      matched_count: matchedCount,
+      total_variance_idr: totalVarianceIdr,
+      results,
+    };
+  }
+
+  listProductRecipes(ctx: AuthenticatedContext): ProductRecipeSummary[] {
+    const showCost = this.canViewFinancialCosts(ctx.roles);
+    return Array.from(this.products.values())
+      .filter((p) => p.is_active)
+      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
+      .map((p) => {
+        const rawItems = this.productRecipes.get(p.id) ?? [];
+        const items: ProductRecipeItem[] = rawItems.map((ri) => {
+          const mat = this.rawMaterials.get(ri.raw_material_id);
+          const builtMat = mat ? this.buildRawMaterial(mat) : null;
+          const unitCost = showCost ? (builtMat?.fifo_next_unit_cost ?? mat?.avg_unit_cost ?? 0) : 0;
+          return {
+            id: ri.id,
+            product_id: p.id,
+            product_name: p.name,
+            raw_material_id: ri.raw_material_id,
+            raw_material_code: mat?.code ?? '-',
+            raw_material_name: mat?.name ?? 'Bahan',
+            unit: mat?.unit ?? 'gram',
+            qty_per_unit: ri.qty_per_unit,
+            avg_unit_cost: unitCost,
+            cost_per_unit_idr: showCost ? Math.round(ri.qty_per_unit * unitCost) : 0,
+            current_stock: mat ? roundQty(mat.current_stock) : 0,
+          };
+        });
+        const hpp = showCost ? items.reduce((s, i) => s + (i.cost_per_unit_idr ?? 0), 0) : 0;
+        return {
+          product_id: p.id,
+          sku: p.sku,
+          product_name: p.name,
+          category: (p.category_id ? this.categories.get(p.category_id)?.name : undefined) ?? '-',
+          base_unit: p.base_unit,
+          image_url: p.image_url ?? null,
+          items,
+          hpp_per_unit_idr: hpp,
+        };
+      });
+  }
+
+  saveProductRecipe(
+    ctx: AuthenticatedContext,
+    productId: string,
+    items: Array<{ raw_material_id: string; qty_per_unit: number }>
+  ): ProductRecipeSummary {
+    if (!hasPermission(ctx.roles, 'products:write') && !hasPermission(ctx.roles, 'production:write')) {
+      throw new DomainError(403, 'FORBIDDEN', 'Role Anda tidak memiliki izin mengatur resep bahan baku produk.');
+    }
+    const prod = this.products.get(productId);
+    if (!prod) throw new DomainError(404, 'PRODUCT_NOT_FOUND', 'Produk kue tidak ditemukan.');
+
+    for (const item of items) {
+      if (!this.rawMaterials.has(item.raw_material_id)) {
+        throw new DomainError(400, 'RAW_MATERIAL_NOT_FOUND', 'Salah satu bahan baku pada resep tidak ditemukan.');
+      }
+    }
+
+    const saved = items.map((i) => ({
+      id: crypto.randomUUID(),
+      raw_material_id: i.raw_material_id,
+      qty_per_unit: roundQty(i.qty_per_unit),
+    }));
+    this.productRecipes.set(productId, saved);
+
+    this.appendAudit(
+      ctx,
+      'save_product_recipe',
+      'products',
+      productId,
+      null,
+      { product_name: prod.name, ingredient_count: saved.length },
+      `Update resep / BOM bahan baku untuk ${prod.name}`
+    );
+
+    return this.listProductRecipes(ctx).find((r) => r.product_id === productId)!;
+  }
+
+  getRawMaterialReport(
+    _ctx: AuthenticatedContext,
+    params: {
+      month?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      granularity?: RawMaterialReportGranularity;
+    }
+  ): RawMaterialReportResponse {
+    const today = getJakartaDateParts().isoDate;
+    let dateFrom = params.dateFrom || `${today.slice(0, 7)}-01`;
+    let dateTo = params.dateTo || today;
+    const monthParam = params.month && /^\d{4}-\d{2}$/.test(params.month) ? params.month : null;
+
+    if (monthParam) {
+      const [yStr, mStr] = monthParam.split('-');
+      const year = Number(yStr);
+      const mon = Number(mStr);
+      const lastDay = new Date(Date.UTC(year, mon, 0)).getUTCDate();
+      dateFrom = `${monthParam}-01`;
+      dateTo = `${monthParam}-${String(lastDay).padStart(2, '0')}`;
+    }
+
+    const granularity: RawMaterialReportGranularity = params.granularity ?? 'daily';
+
+    const parseIsoUtc = (iso: string): number => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+      if (!m) {
+        throw new DomainError(400, 'INVALID_DATE_FORMAT', 'Format tanggal harus YYYY-MM-DD.');
+      }
+      return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    };
+
+    const startMs = parseIsoUtc(dateFrom);
+    const endMs = parseIsoUtc(dateTo);
+    if (startMs > endMs) {
+      throw new DomainError(
+        400,
+        'INVALID_DATE_RANGE',
+        'Tanggal mulai tidak boleh melebihi tanggal akhir.'
+      );
+    }
+    const dayCount = Math.floor((endMs - startMs) / 86_400_000) + 1;
+    if (granularity === 'daily' && dayCount > 31) {
+      throw new DomainError(
+        400,
+        'RANGE_EXCEEDS_ONE_MONTH',
+        'Periode matriks pemakaian harian maksimal 1 bulan (31 hari). Pilih rentang maksimal 31 hari atau gunakan tampilan Per Minggu / Per Bulan.'
+      );
+    }
+
+    const purchases = this.rawMaterialPurchases
+      .filter((p) => p.purchase_date >= dateFrom && p.purchase_date <= dateTo)
+      .sort((a, b) => b.purchase_date.localeCompare(a.purchase_date) || b.created_at.localeCompare(a.created_at));
+
+    const usages = this.rawMaterialUsages
+      .filter((u) => u.usage_date >= dateFrom && u.usage_date <= dateTo)
+      .sort((a, b) => b.usage_date.localeCompare(a.usage_date) || b.created_at.localeCompare(a.created_at));
+
+    const allMaterials = Array.from(this.rawMaterials.values())
+      .filter((m) => m.is_active)
+      .map((m) => this.buildRawMaterial(m))
+      .sort((a, b) => a.code.localeCompare(b.code));
+
+    const materialsSummary: RawMaterialPeriodSummaryRow[] = allMaterials.map((m) => {
+      const pList = purchases.filter((p) => p.raw_material_id === m.id);
+      const uList = usages.filter((u) => u.raw_material_id === m.id);
+      const operationalUsages = uList.filter((u) => u.usage_type !== 'so_loss' && u.usage_type !== 'so_surplus');
+      const soUsages = uList.filter((u) => u.usage_type === 'so_loss' || u.usage_type === 'so_surplus');
+      const purchasedQty = roundQty(pList.reduce((s, p) => s + p.qty, 0));
+      const purchasedIdr = pList.reduce((s, p) => s + p.total_cost_idr, 0);
+      const usedQty = roundQty(operationalUsages.reduce((s, u) => s + u.qty_used, 0));
+      const usedIdr = operationalUsages.reduce((s, u) => s + u.total_cost_idr, 0);
+      const rejectIdr = operationalUsages.reduce((s, u) => s + u.reject_cost_idr, 0);
+      const soDiffQty = roundQty(soUsages.reduce((s, u) => s - u.qty_used, 0)); // negative = loss, positive = surplus
+      const soVarianceIdr = soUsages.reduce((s, u) => s + (u.so_variance_idr ?? 0), 0);
+      return {
+        raw_material_id: m.id,
+        code: m.code,
+        name: m.name,
+        category: m.category,
+        unit: m.unit,
+        avg_unit_cost: m.avg_unit_cost,
+        fifo_next_unit_cost: m.fifo_next_unit_cost ?? m.avg_unit_cost,
+        purchased_qty: purchasedQty,
+        purchased_idr: purchasedIdr,
+        used_qty: usedQty,
+        used_idr: usedIdr,
+        reject_idr: rejectIdr,
+        so_diff_qty: soDiffQty,
+        so_variance_idr: soVarianceIdr,
+        remaining_stock: m.current_stock,
+        remaining_value_idr: m.stock_value_idr,
+        minimum_stock: m.minimum_stock,
+        status: m.status,
+      };
+    });
+
+    // Build timeline buckets & Cross-Tab Matrix (Bahan Baku x Tanggal/Minggu/Bulan)
+    const MONTH_NAMES = [
+      'Januari',
+      'Februari',
+      'Maret',
+      'April',
+      'Mei',
+      'Juni',
+      'Juli',
+      'Agustus',
+      'September',
+      'Oktober',
+      'November',
+      'Desember',
+    ];
+    const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+    const bucketInfo = (
+      isoDate: string
+    ): { key: string; label: string; shortLabel: string; dFrom: string; dTo: string } => {
+      const [y, m, d] = isoDate.split('-').map(Number);
+      if (granularity === 'monthly') {
+        const ym = isoDate.slice(0, 7);
+        const lastD = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        return {
+          key: ym,
+          label: `${MONTH_NAMES[(m || 1) - 1]} ${y}`,
+          shortLabel: `${SHORT_MONTHS[(m || 1) - 1]} ${y}`,
+          dFrom: `${ym}-01`,
+          dTo: `${ym}-${String(lastD).padStart(2, '0')}`,
+        };
+      }
+      if (granularity === 'weekly') {
+        const weekNum = Math.floor(((d || 1) - 1) / 7) + 1;
+        const startDay = (weekNum - 1) * 7 + 1;
+        const lastD = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const endDay = Math.min(startDay + 6, lastD);
+        const ym = isoDate.slice(0, 7);
+        return {
+          key: `${ym}-W${weekNum}`,
+          label: `Minggu ${weekNum} (${String(startDay).padStart(2, '0')}–${String(endDay).padStart(2, '0')} ${SHORT_MONTHS[(m || 1) - 1]} ${y})`,
+          shortLabel: `Mgg ${weekNum} (${String(startDay).padStart(2, '0')}-${String(endDay).padStart(2, '0')})`,
+          dFrom: `${ym}-${String(startDay).padStart(2, '0')}`,
+          dTo: `${ym}-${String(endDay).padStart(2, '0')}`,
+        };
+      }
+      return {
+        key: isoDate,
+        label: formatJakartaDate(isoDate),
+        shortLabel: `${String(d || 1).padStart(2, '0')} ${SHORT_MONTHS[(m || 1) - 1]}`,
+        dFrom: isoDate,
+        dTo: isoDate,
+      };
+    };
+
+    const bucketMap = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        short_label: string;
+        date_from: string;
+        date_to: string;
+        batches: Set<string>;
+        purchase_idr: number;
+        usage_cost_idr: number;
+        reject_cost_idr: number;
+        so_variance_idr: number;
+        matMap: Map<
+          string,
+          {
+            raw_material_id: string;
+            raw_material_code: string;
+            raw_material_name: string;
+            unit: RawMaterialUnit;
+            qty_used: number;
+            cost_idr: number;
+            reject_cost_idr: number;
+          }
+        >;
+      }
+    >();
+
+    const getOrCreateBucket = (isoDate: string) => {
+      const info = bucketInfo(isoDate);
+      let b = bucketMap.get(info.key);
+      if (!b) {
+        b = {
+          key: info.key,
+          label: info.label,
+          short_label: info.shortLabel,
+          date_from: info.dFrom,
+          date_to: info.dTo,
+          batches: new Set<string>(),
+          purchase_idr: 0,
+          usage_cost_idr: 0,
+          reject_cost_idr: 0,
+          so_variance_idr: 0,
+          matMap: new Map(),
+        };
+        bucketMap.set(info.key, b);
+      }
+      return b;
+    };
+
+    for (const p of purchases) {
+      const b = getOrCreateBucket(p.purchase_date);
+      b.purchase_idr += p.total_cost_idr;
+    }
+
+    for (const u of usages) {
+      const b = getOrCreateBucket(u.usage_date);
+      if (u.production_batch_id) b.batches.add(u.production_batch_id);
+      if (u.usage_type === 'so_loss' || u.usage_type === 'so_surplus') {
+        b.so_variance_idr += u.so_variance_idr ?? 0;
+        continue;
+      }
+      b.usage_cost_idr += u.total_cost_idr;
+      b.reject_cost_idr += u.reject_cost_idr;
+      const cur = b.matMap.get(u.raw_material_id) ?? {
+        raw_material_id: u.raw_material_id,
+        raw_material_code: u.raw_material_code,
+        raw_material_name: u.raw_material_name,
+        unit: u.unit,
+        qty_used: 0,
+        cost_idr: 0,
+        reject_cost_idr: 0,
+      };
+      cur.qty_used = roundQty(cur.qty_used + u.qty_used);
+      cur.cost_idr += u.total_cost_idr;
+      cur.reject_cost_idr += u.reject_cost_idr;
+      b.matMap.set(u.raw_material_id, cur);
+    }
+
+    const timeline: RawMaterialTimelineBucket[] = Array.from(bucketMap.values())
+      .sort((a, b) => b.key.localeCompare(a.key))
+      .map((b) => ({
+        key: b.key,
+        label: b.label,
+        date_from: b.date_from,
+        date_to: b.date_to,
+        batch_count: b.batches.size,
+        purchase_idr: b.purchase_idr,
+        usage_cost_idr: b.usage_cost_idr,
+        reject_cost_idr: b.reject_cost_idr,
+        so_variance_idr: b.so_variance_idr,
+        materials: Array.from(b.matMap.values()).sort((x, y) => y.cost_idr - x.cost_idr),
+      }));
+
+    // Build full chronological Cross-Tab Matrix columns across the entire selected period
+    // Daily mode: ALL consecutive calendar days 1..30/31 (max 31 days / 1 month)!
+    // Weekly / Monthly mode: all sequential buckets covering dateFrom..dateTo.
+    const WEEKDAYS_ID = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+    const sameMonth = dateFrom.slice(0, 7) === dateTo.slice(0, 7);
+    const matrixColumns: RawMaterialMatrixColumn[] = [];
+
+    if (granularity === 'daily') {
+      for (let i = 0; i < dayCount; i++) {
+        const dt = new Date(startMs + i * 86_400_000);
+        const y = dt.getUTCFullYear();
+        const m = dt.getUTCMonth() + 1;
+        const d = dt.getUTCDate();
+        const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        const hit = bucketMap.get(iso);
+        matrixColumns.push({
+          key: iso,
+          label: formatJakartaDate(iso),
+          short_label: sameMonth
+            ? String(d)
+            : `${String(d).padStart(2, '0')} ${SHORT_MONTHS[m - 1]}`,
+          day_num: d,
+          weekday_short: WEEKDAYS_ID[dt.getUTCDay()],
+          has_activity: (hit?.matMap.size ?? 0) > 0,
+        });
+      }
+    } else {
+      const seenKeys = new Set<string>();
+      const stepLimit = Math.min(dayCount, 400);
+      for (let i = 0; i < stepLimit; i++) {
+        const dt = new Date(startMs + i * 86_400_000);
+        const y = dt.getUTCFullYear();
+        const m = dt.getUTCMonth() + 1;
+        const d = dt.getUTCDate();
+        const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        const info = bucketInfo(iso);
+        if (!seenKeys.has(info.key)) {
+          seenKeys.add(info.key);
+          const hit = bucketMap.get(info.key);
+          matrixColumns.push({
+            key: info.key,
+            label: info.label,
+            short_label: info.shortLabel,
+            has_activity: (hit?.matMap.size ?? 0) > 0,
+          });
+        }
+      }
+    }
+
+    const activeColumnCount = matrixColumns.filter((c) => c.has_activity).length;
+
+    const colTotals: Record<string, number> = {};
+    for (const col of matrixColumns) {
+      colTotals[col.key] = bucketMap.get(col.key)?.usage_cost_idr ?? 0;
+    }
+
+    const matrixRows: RawMaterialMatrixRow[] = materialsSummary.map((m) => {
+      const cells: Record<string, RawMaterialMatrixCell> = {};
+      for (const col of matrixColumns) {
+        const hit = bucketMap.get(col.key)?.matMap.get(m.raw_material_id);
+        if (hit && hit.qty_used !== 0) {
+          cells[col.key] = { qty: hit.qty_used, cost_idr: hit.cost_idr };
+        }
+      }
+      return {
+        raw_material_id: m.raw_material_id,
+        code: m.code,
+        name: m.name,
+        unit: m.unit,
+        cells,
+        total_qty: m.used_qty,
+        total_cost_idr: m.used_idr,
+        so_variance_idr: m.so_variance_idr,
+        remaining_stock: m.remaining_stock,
+        remaining_value_idr: m.remaining_value_idr,
+        status: m.status,
+      };
+    });
+
+    const periodUsageIdr = usages
+      .filter((u) => u.usage_type !== 'so_loss' && u.usage_type !== 'so_surplus')
+      .reduce((s, u) => s + u.total_cost_idr, 0);
+    const periodSoVarianceIdr = usages.reduce((s, u) => s + (u.so_variance_idr ?? 0), 0);
+
+    return {
+      costing_method: 'FIFO',
+      date_from: dateFrom,
+      date_to: dateTo,
+      month: monthParam,
+      day_count: dayCount,
+      active_column_count: activeColumnCount,
+      granularity,
+      kpis: {
+        total_materials: allMaterials.length,
+        low_or_minus_count: allMaterials.filter((m) => m.status !== 'AMAN').length,
+        total_stock_value_idr: allMaterials.reduce((s, m) => s + Math.max(0, m.stock_value_idr), 0),
+        period_purchase_idr: purchases.reduce((s, p) => s + p.total_cost_idr, 0),
+        period_usage_idr: periodUsageIdr,
+        period_reject_cost_idr: usages.reduce((s, u) => s + u.reject_cost_idr, 0),
+        period_so_variance_idr: periodSoVarianceIdr,
+      },
+      materials_summary: materialsSummary,
+      matrix: {
+        columns: matrixColumns,
+        rows: matrixRows,
+        col_totals: colTotals,
+      },
+      timeline,
+      purchases,
+      usages,
+    };
+  }
+
+  buildRawMaterialExportSheets(
+    report: RawMaterialReportResponse,
+    targetFormat: 'pdf' | 'excel' = 'pdf'
+  ): ExportSheet[] {
+    const granLabel =
+      report.granularity === 'weekly'
+        ? 'Per Minggu'
+        : report.granularity === 'monthly'
+          ? 'Per Bulan'
+          : 'Per Tanggal (1-31)';
+    const sameMonth = report.date_from.slice(0, 7) === report.date_to.slice(0, 7);
+    const colHdr = (c: RawMaterialMatrixColumn) =>
+      report.granularity === 'daily' && c.day_num && sameMonth ? `Tgl ${c.day_num}` : c.short_label;
+
+    const matrixSheets: ExportSheet[] = [];
+
+    if (targetFormat === 'excel') {
+      // Excel supports full continuous horizontal calendar 1..30/31 in a single wide table!
+      // Sheet 1: Combined Qty + Rupiah FIFO per date 1..31
+      const allCols = report.matrix.columns;
+      const combinedHeaders = [
+        'Kode',
+        'Bahan Baku',
+        'Satuan',
+        ...allCols.map(colHdr),
+        'Total Qty',
+        'Total Biaya (Rp)',
+        'Selisih SO (Rp)',
+        'Sisa Stok',
+        'Valuasi Sisa (Rp)',
+      ];
+      const combinedRows: Array<Array<string | number>> = report.matrix.rows.map((r) => [
+        r.code,
+        r.name,
+        r.unit,
+        ...allCols.map((c) => {
+          const cell = r.cells[c.key];
+          return cell ? `${cell.qty.toLocaleString('id-ID')} (${formatIdr(cell.cost_idr)})` : '-';
+        }),
+        r.total_qty,
+        r.total_cost_idr,
+        r.so_variance_idr,
+        r.remaining_stock,
+        r.remaining_value_idr,
+      ]);
+      combinedRows.push([
+        'TOTAL',
+        'TOTAL BIAYA HARIAN (RP)',
+        '-',
+        ...allCols.map((c) => report.matrix.col_totals[c.key] ?? 0),
+        '-',
+        report.kpis.period_usage_idr,
+        report.kpis.period_so_variance_idr,
+        '-',
+        report.kpis.total_stock_value_idr,
+      ]);
+
+      // Sheet 2: Pure numeric Rupiah matrix across 1..31 (ready for Excel SUM & charts!)
+      const rpHeaders = [
+        'Kode',
+        'Bahan Baku',
+        'Satuan',
+        ...allCols.map(colHdr),
+        'Total Biaya (Rp)',
+        'Selisih SO (Rp)',
+        'Valuasi Sisa (Rp)',
+      ];
+      const rpRows: Array<Array<string | number>> = report.matrix.rows.map((r) => [
+        r.code,
+        r.name,
+        r.unit,
+        ...allCols.map((c) => r.cells[c.key]?.cost_idr ?? 0),
+        r.total_cost_idr,
+        r.so_variance_idr,
+        r.remaining_value_idr,
+      ]);
+      rpRows.push([
+        'TOTAL',
+        'TOTAL RUPIAH FIFO PER TANGGAL',
+        '-',
+        ...allCols.map((c) => report.matrix.col_totals[c.key] ?? 0),
+        report.kpis.period_usage_idr,
+        report.kpis.period_so_variance_idr,
+        report.kpis.total_stock_value_idr,
+      ]);
+
+      // Sheet 3: Pure numeric Qty matrix across 1..31
+      const qtyHeaders = [
+        'Kode',
+        'Bahan Baku',
+        'Satuan',
+        ...allCols.map(colHdr),
+        'Total Qty',
+        'Sisa Stok',
+      ];
+      const qtyRows: Array<Array<string | number>> = report.matrix.rows.map((r) => [
+        r.code,
+        r.name,
+        r.unit,
+        ...allCols.map((c) => r.cells[c.key]?.qty ?? 0),
+        r.total_qty,
+        r.remaining_stock,
+      ]);
+
+      matrixSheets.push(
+        {
+          id: 'rm_matrix_combined',
+          sheetName: 'Matriks_Harian_Qty_Rp',
+          title: `Matriks Pemakaian Bahan Baku ${granLabel} — Qty & Rupiah FIFO`,
+          headers: combinedHeaders,
+          rows: combinedRows,
+        },
+        {
+          id: 'rm_matrix_idr',
+          sheetName: 'Matriks_Rupiah_FIFO',
+          title: `Matriks Nilai Rupiah (Rp) Pemakaian FIFO ${granLabel}`,
+          headers: rpHeaders,
+          rows: rpRows,
+        },
+        {
+          id: 'rm_matrix_qty',
+          sheetName: 'Matriks_Qty_Harian',
+          title: `Matriks Qty Pemakaian Bahan Baku ${granLabel}`,
+          headers: qtyHeaders,
+          rows: qtyRows,
+        }
+      );
+    } else {
+      // PDF: Show EVERY single calendar day (1..30/31) with crisp 2-line cells (Qty + Value Rp)!
+      // When > 10 columns, partition cleanly into calendar blocks (e.g. Tgl 1-10, 11-20, 21-31)
+      // so every date column has generous width (~52-60pt) and zero cramped digits.
+      const allCols = report.matrix.columns;
+      if (allCols.length <= 10) {
+        const headers = [
+          'Bahan Baku',
+          ...allCols.map(colHdr),
+          'Total Pakai',
+          'Selisih SO',
+          'Sisa Akhir',
+        ];
+        const rows: Array<Array<string | number>> = report.matrix.rows.map((r) => [
+          `${r.name}\n(${r.unit})`,
+          ...allCols.map((c) => {
+            const cell = r.cells[c.key];
+            return cell ? `${cell.qty.toLocaleString('id-ID')}\n${formatIdr(cell.cost_idr)}` : '-';
+          }),
+          `${r.total_qty.toLocaleString('id-ID')} ${r.unit}\n${formatIdr(r.total_cost_idr)}`,
+          r.so_variance_idr !== 0 ? formatIdr(r.so_variance_idr) : '-',
+          `${r.remaining_stock.toLocaleString('id-ID')} ${r.unit}\n${formatIdr(r.remaining_value_idr)}`,
+        ]);
+        rows.push([
+          'TOTAL BIAYA (RP)',
+          ...allCols.map((c) => {
+            const v = report.matrix.col_totals[c.key] ?? 0;
+            return v > 0 ? formatIdr(v) : '-';
+          }),
+          formatIdr(report.kpis.period_usage_idr),
+          report.kpis.period_so_variance_idr !== 0 ? formatIdr(report.kpis.period_so_variance_idr) : 'Rp 0',
+          formatIdr(report.kpis.total_stock_value_idr),
+        ]);
+        matrixSheets.push({
+          id: 'rm_matrix_block_1',
+          sheetName: 'Matriks_Harian',
+          title: `Matriks Pemakaian Bahan Baku ${granLabel} — Qty & Nilai Rupiah FIFO`,
+          headers,
+          rows,
+        });
+      } else {
+        // Partition into clean calendar chunks (1-10, 11-20, 21-31 or balanced halves for 11-20 days)
+        const chunks: RawMaterialMatrixColumn[][] = [];
+        if (allCols.length <= 20) {
+          const mid = Math.ceil(allCols.length / 2);
+          chunks.push(allCols.slice(0, mid), allCols.slice(mid));
+        } else {
+          chunks.push(allCols.slice(0, 10), allCols.slice(10, 20), allCols.slice(20));
+        }
+
+        chunks.forEach((chunk, idx) => {
+          const firstCol = chunk[0];
+          const lastCol = chunk[chunk.length - 1];
+          const rangeLabel =
+            firstCol && lastCol
+              ? `${colHdr(firstCol)} s/d ${colHdr(lastCol)}`
+              : `Bagian ${idx + 1}`;
+          const headers = ['Bahan Baku', ...chunk.map(colHdr), 'Subtotal Blok'];
+          let blockTotalIdr = 0;
+
+          const rows: Array<Array<string | number>> = report.matrix.rows.map((r) => {
+            let subQty = 0;
+            let subCost = 0;
+            const dateCells = chunk.map((c) => {
+              const cell = r.cells[c.key];
+              if (!cell) return '-';
+              subQty = roundQty(subQty + cell.qty);
+              subCost += cell.cost_idr;
+              return `${cell.qty.toLocaleString('id-ID')}\n${formatIdr(cell.cost_idr)}`;
+            });
+            blockTotalIdr += subCost;
+            return [
+              `${r.name} (${r.unit})`,
+              ...dateCells,
+              subCost > 0
+                ? `${subQty.toLocaleString('id-ID')} ${r.unit}\n${formatIdr(subCost)}`
+                : '-',
+            ];
+          });
+
+          rows.push([
+            'TOTAL BIAYA (RP)',
+            ...chunk.map((c) => {
+              const v = report.matrix.col_totals[c.key] ?? 0;
+              return v > 0 ? formatIdr(v) : '-';
+            }),
+            formatIdr(blockTotalIdr),
+          ]);
+
+          matrixSheets.push({
+            id: `rm_matrix_block_${idx + 1}`,
+            sheetName: `Matriks_Bag_${idx + 1}`,
+            title: `Matriks Pemakaian Harian FIFO — ${rangeLabel} (Qty & Nilai Rp)`,
+            headers,
+            rows,
+          });
+        });
+      }
+    }
+
+    const summaryRows: Array<Array<string | number>> = report.materials_summary.map((m) => [
+      m.code,
+      m.name,
+      formatIdr(m.fifo_next_unit_cost),
+      `${m.purchased_qty} ${m.unit} (${formatIdr(m.purchased_idr)})`,
+      `${m.used_qty} ${m.unit} (${formatIdr(m.used_idr)})`,
+      m.so_variance_idr !== 0 ? formatIdr(m.so_variance_idr) : '-',
+      `${m.remaining_stock} ${m.unit}`,
+      formatIdr(m.remaining_value_idr),
+      m.status,
+    ]);
+    summaryRows.push([
+      'TOTAL',
+      `${report.materials_summary.length} Bahan Baku (FIFO)`,
+      '-',
+      formatIdr(report.kpis.period_purchase_idr),
+      formatIdr(report.kpis.period_usage_idr),
+      report.kpis.period_so_variance_idr !== 0 ? formatIdr(report.kpis.period_so_variance_idr) : 'Rp 0',
+      '-',
+      formatIdr(report.kpis.total_stock_value_idr),
+      '-',
+    ]);
+
+    const usageRows: Array<Array<string | number>> = report.usages.map((u) => [
+      u.usage_date,
+      u.batch_no ?? (u.usage_type === 'waste' ? 'Susut/Rusak' : u.usage_type === 'so_loss' || u.usage_type === 'so_surplus' ? 'Stock Opname' : 'Manual'),
+      u.raw_material_name,
+      `${u.qty_used} ${u.unit}`,
+      u.fifo_breakdown ?? formatIdr(u.unit_cost_idr),
+      u.usage_type === 'so_loss' || u.usage_type === 'so_surplus'
+        ? formatIdr(u.so_variance_idr ?? 0)
+        : formatIdr(u.total_cost_idr),
+      u.created_by_name,
+    ]);
+
+    const purchaseRows: Array<Array<string | number>> = report.purchases.map((p) => [
+      p.purchase_date,
+      p.purchase_no,
+      p.raw_material_name,
+      p.supplier_name ?? '-',
+      `${p.qty} ${p.unit}`,
+      `${p.remaining_qty ?? 0} ${p.unit}`,
+      formatIdr(p.total_cost_idr),
+      `${formatIdr(p.unit_cost_idr)}/${p.unit}`,
+      p.pic_name,
+    ]);
+
+    return [
+      ...matrixSheets,
+      {
+        id: 'rm_summary',
+        sheetName: 'Ringkasan_FIFO_Bahan',
+        title: 'Ringkasan Stok FIFO, Pembelian, Pemakaian, Selisih SO & Valuasi Sisa (Rp)',
+        headers: [
+          'Kode',
+          'Nama Bahan Baku',
+          'Harga FIFO',
+          'Pembelian (Rp)',
+          'Pemakaian (Rp)',
+          'Selisih SO (Rp)',
+          'Sisa Stok',
+          'Valuasi Sisa (Rp)',
+          'Status',
+        ],
+        rows: summaryRows,
+      },
+      {
+        id: 'rm_usages',
+        sheetName: 'Log_FIFO_Pemakaian',
+        title: 'Log Pemakaian Produksi & Stock Opname (Rincian Lot FIFO)',
+        headers: [
+          'Tanggal',
+          'Ref / Batch',
+          'Bahan Baku',
+          'Qty',
+          'Rincian Lot FIFO',
+          'Nilai (Rp)',
+          'PIC',
+        ],
+        rows: usageRows,
+      },
+      {
+        id: 'rm_purchases',
+        sheetName: 'Lot_Pembelian_FIFO',
+        title: 'Riwayat Pembelian & Sisa Lot FIFO per Batch Beli',
+        headers: [
+          'Tanggal',
+          'No Beli',
+          'Bahan Baku',
+          'Supplier',
+          'Qty Beli',
+          'Sisa Lot',
+          'Total Beli (Rp)',
+          'Harga / Unit',
+          'PIC',
+        ],
+        rows: purchaseRows,
+      },
+    ];
   }
 
   // =========================================================================
@@ -5219,7 +8558,8 @@ export class CheeseOpsStore {
       department: string,
       phone: string,
       bio: string,
-      outletId: string | null = null
+      outletId: string | null = null,
+      passwordPlain = 'CheeseOps2026!'
     ) => {
       const salt = `salt-${id.slice(0, 8)}`;
       const user: InternalUser = {
@@ -5236,7 +8576,7 @@ export class CheeseOpsStore {
         mfa_enabled: mfa,
         last_seen_at: new Date(Date.now() - 1800_000).toISOString(),
         password_salt: salt,
-        password_hash: hashPassword('CheeseOps2026!', salt),
+        password_hash: hashPassword(passwordPlain, salt),
         created_at: now,
         updated_at: now,
       };
@@ -5255,6 +8595,18 @@ export class CheeseOpsStore {
     const pikUserId = '11111111-1111-4111-8111-111111111113';
     const bsdUserId = '11111111-1111-4111-8111-111111111114';
 
+    mkUser(
+      '291349b6-e50d-4e0d-a4c4-c2448badc6b0',
+      'masterrules@gmail.com',
+      'Master Rules (JCF)',
+      ['master'],
+      true,
+      'Direksi & Master Kontrol',
+      '0811-555-0000',
+      'Akun Master Utama CheeseOps WMS',
+      null,
+      'masterrules123'
+    );
     mkUser(masterId, 'master@jcf.internal', 'Hendra Wijaya (Master)', ['master'], true, 'Direksi & Master Kontrol', '0811-555-0001', 'Master pengendali seluruh akun & operasional CheeseOps');
     mkUser(adminId, 'admin@jcf.internal', 'Raka Pratama (Admin)', ['admin'], true, 'Admin Operasional', '0812-555-0101', 'Koordinator PO & Operasional Harian');
     mkUser(supId, 'supervisor@jcf.internal', 'Nadia Kusuma (Supervisor)', ['supervisor'], true, 'Supervisi & QC', '0812-555-0102', 'Supervisor Shift & Approval Stok');
@@ -5291,23 +8643,120 @@ export class CheeseOpsStore {
       this.outlets.set(o.id, { ...o, created_at: now, created_by: adminId, updated_at: now });
     }
 
-    // Products
+    // Products (Equipped with official Jakarta Cheese Factory product photos from jakartacheesefactory.com)
     const productsSeed = [
-      { id: '44444444-4444-4444-8444-444444444401', sku: 'JCF-BC-01', name: 'Original Basque Cheesecake 16cm', category_id: cats[0].id, base_unit: 'Pcs', minimum_stock: 25, sort_order: 10 },
-      { id: '44444444-4444-4444-8444-444444444402', sku: 'JCF-BC-02', name: 'Choco Lava Basque Cheesecake 16cm', category_id: cats[0].id, base_unit: 'Pcs', minimum_stock: 20, sort_order: 20 },
-      { id: '44444444-4444-4444-8444-444444444403', sku: 'JCF-BC-03', name: 'Matcha Kyoto Basque Cheesecake 16cm', category_id: cats[0].id, base_unit: 'Pcs', minimum_stock: 18, sort_order: 30 },
-      { id: '44444444-4444-4444-8444-444444444404', sku: 'JCF-CT-01', name: 'Classic Baked Cheese Tart', category_id: cats[1].id, base_unit: 'Pcs', minimum_stock: 50, sort_order: 40 },
-      { id: '44444444-4444-4444-8444-444444444405', sku: 'JCF-CT-02', name: 'Salted Caramel Cheese Tart', category_id: cats[1].id, base_unit: 'Pcs', minimum_stock: 35, sort_order: 50 },
-      { id: '44444444-4444-4444-8444-444444444406', sku: 'JCF-DB-01', name: 'Tiramisu Cheese Dessert Box', category_id: cats[2].id, base_unit: 'Pcs', minimum_stock: 25, sort_order: 60 },
-      { id: '44444444-4444-4444-8444-444444444407', sku: 'JCF-DB-02', name: 'Lotus Biscoff Cheese Box', category_id: cats[2].id, base_unit: 'Pcs', minimum_stock: 25, sort_order: 70 },
-      { id: '44444444-4444-4444-8444-444444444408', sku: 'JCF-SH-01', name: 'Mini Cheese Assorted Hampers', category_id: cats[3].id, base_unit: 'Pcs', minimum_stock: 15, sort_order: 80 },
+      { id: '44444444-4444-4444-8444-444444444401', sku: 'JCF-BC-01', name: 'Original Basque Cheesecake 16cm', category_id: cats[0].id, base_unit: 'Pcs', minimum_stock: 25, image_url: '/products/chiffon-extra-cheese.png', sort_order: 10 },
+      { id: '44444444-4444-4444-8444-444444444402', sku: 'JCF-BC-02', name: 'Choco Lava Basque Cheesecake 16cm', category_id: cats[0].id, base_unit: 'Pcs', minimum_stock: 20, image_url: '/products/brownies-cheese.png', sort_order: 20 },
+      { id: '44444444-4444-4444-8444-444444444403', sku: 'JCF-BC-03', name: 'Matcha Kyoto Basque Cheesecake 16cm', category_id: cats[0].id, base_unit: 'Pcs', minimum_stock: 18, image_url: '/products/brownies-almond.png', sort_order: 30 },
+      { id: '44444444-4444-4444-8444-444444444404', sku: 'JCF-CT-01', name: 'Classic Baked Cheese Tart', category_id: cats[1].id, base_unit: 'Pcs', minimum_stock: 50, image_url: '/products/pie-susu.png', sort_order: 40 },
+      { id: '44444444-4444-4444-8444-444444444405', sku: 'JCF-CT-02', name: 'Salted Caramel Cheese Tart', category_id: cats[1].id, base_unit: 'Pcs', minimum_stock: 35, image_url: '/products/banana-puff-choco-cheese.png', sort_order: 50 },
+      { id: '44444444-4444-4444-8444-444444444406', sku: 'JCF-DB-01', name: 'Tiramisu Cheese Dessert Box', category_id: cats[2].id, base_unit: 'Pcs', minimum_stock: 25, image_url: '/products/bolen-cheese.jpg', sort_order: 60 },
+      { id: '44444444-4444-4444-8444-444444444407', sku: 'JCF-DB-02', name: 'Lotus Biscoff Cheese Box', category_id: cats[2].id, base_unit: 'Pcs', minimum_stock: 25, image_url: '/products/bolen-choco-cheese.jpg', sort_order: 70 },
+      { id: '44444444-4444-4444-8444-444444444408', sku: 'JCF-SH-01', name: 'Mini Cheese Assorted Hampers', category_id: cats[3].id, base_unit: 'Pcs', minimum_stock: 15, image_url: '/products/brownies-chocochips.png', sort_order: 80 },
     ];
     for (const p of productsSeed) {
       this.products.set(p.id, { ...p, is_active: true, created_at: now, created_by: adminId, updated_at: now });
     }
 
-    // Opening Inventory Movements (cutover date: 1st of current month)
+    // Seed Default Couriers / Pengirim (editable from Settings -> Pengirim / Kurir)
+    const couriersSeed = [
+      { id: '66666666-6666-4666-8666-666666666601', name: 'Arif Hidayat', phone: '0812-5501-0101', vehicle: 'GranMax Chiller B 9102 JCF', notes: 'Pengirim utama rute Selatan & Pusat' },
+      { id: '66666666-6666-4666-8666-666666666602', name: 'Dedi Kurniawan', phone: '0812-5501-0102', vehicle: 'BlindVan Chiller B 9204 JCF', notes: 'Rute BSD & Tangerang' },
+      { id: '66666666-6666-4666-8666-666666666603', name: 'Wahyu Saputra', phone: '0812-5501-0103', vehicle: 'GranMax Box B 9308 JCF', notes: 'Rute PIK & Utara' },
+      { id: '66666666-6666-4666-8666-666666666604', name: 'Raka Pratama', phone: '0812-5501-0104', vehicle: 'Cadangan / Express', notes: 'Pengiriman darurat & pickup' },
+    ];
+    for (const c of couriersSeed) {
+      this.couriers.set(c.id, { ...c, is_active: true, created_at: now, updated_at: now });
+    }
+
+    // Seed Raw Materials (Bahan Baku Kue JCF) + Opening Purchases with Moving Average Cost (IDR)
     const cutoverDate = `${monthPrefix}-01`;
+    const rawSeed: Array<{
+      id: string;
+      code: string;
+      name: string;
+      category: string;
+      unit: RawMaterialUnit;
+      min: number;
+      openQty: number;
+      openCostIdr: number;
+      supplier: string;
+    }> = [
+        { id: '77777777-7777-4777-8777-777777777701', code: 'BB-CC-01', name: 'Cream Cheese Anchor', category: 'Dairy & Keju', unit: 'gram', min: 15000, openQty: 60000, openCostIdr: 8_700_000, supplier: 'PT Fonterra Dairy Indonesia' },
+        { id: '77777777-7777-4777-8777-777777777702', code: 'BB-WC-01', name: 'Whipping Cream Dairy', category: 'Dairy & Keju', unit: 'ml', min: 10000, openQty: 40000, openCostIdr: 3_000_000, supplier: 'PT Fonterra Dairy Indonesia' },
+        { id: '77777777-7777-4777-8777-777777777703', code: 'BB-TL-01', name: 'Telur Ayam Omega', category: 'Telur & Segar', unit: 'butir', min: 200, openQty: 900, openCostIdr: 2_250_000, supplier: 'Peternakan Omega Jaya' },
+        { id: '77777777-7777-4777-8777-777777777704', code: 'BB-GL-01', name: 'Gula Kastor Halus', category: 'Bahan Kering', unit: 'gram', min: 8000, openQty: 30000, openCostIdr: 570_000, supplier: 'CV Manis Nusantara' },
+        { id: '77777777-7777-4777-8777-777777777705', code: 'BB-TP-01', name: 'Tepung Terigu Protein Rendah', category: 'Bahan Kering', unit: 'gram', min: 6000, openQty: 25000, openCostIdr: 375_000, supplier: 'PT Bogasari Distribusi' },
+        { id: '77777777-7777-4777-8777-777777777706', code: 'BB-CH-01', name: 'Dark Couverture Chocolate 54%', category: 'Cokelat & Perisa', unit: 'gram', min: 4000, openQty: 15000, openCostIdr: 2_850_000, supplier: 'Callebaut Partner ID' },
+        { id: '77777777-7777-4777-8777-777777777707', code: 'BB-MT-01', name: 'Kyoto Ceremonial Matcha Powder', category: 'Cokelat & Perisa', unit: 'gram', min: 1000, openQty: 3500, openCostIdr: 2_450_000, supplier: 'Uji Matcha Import' },
+        { id: '77777777-7777-4777-8777-777777777708', code: 'BB-TS-01', name: 'Tart Shell Butter Premix', category: 'Pastry & Crust', unit: 'pcs', min: 120, openQty: 450, openCostIdr: 1_350_000, supplier: 'JCF Pastry Kitchen' },
+        { id: '77777777-7777-4777-8777-777777777709', code: 'BB-LB-01', name: 'Lotus Biscoff Spread & Crumb', category: 'Cokelat & Perisa', unit: 'gram', min: 2500, openQty: 8000, openCostIdr: 1_280_000, supplier: 'PT Global Gourmet' },
+        { id: '77777777-7777-4777-8777-777777777710', code: 'BB-BX-01', name: 'Exclusive Box Kemasan JCF', category: 'Kemasan', unit: 'pcs', min: 150, openQty: 600, openCostIdr: 2_400_000, supplier: 'PT Kemasan Prima' },
+      ];
+
+    for (let i = 0; i < rawSeed.length; i++) {
+      const rm = rawSeed[i];
+      const unitCost = Math.round((rm.openCostIdr / rm.openQty) * 100) / 100;
+      this.rawMaterials.set(rm.id, {
+        id: rm.id,
+        code: rm.code,
+        name: rm.name,
+        category: rm.category,
+        unit: rm.unit,
+        current_stock: rm.openQty,
+        minimum_stock: rm.min,
+        avg_unit_cost: unitCost,
+        is_active: true,
+        created_by: adminId,
+        updated_by: null,
+        created_at: now,
+        updated_at: now,
+      });
+      this.rawMaterialPurchases.push({
+        id: crypto.randomUUID(),
+        purchase_no: `BBL/${cutoverDate.replace(/-/g, '')}/${String(i + 1).padStart(3, '0')}`,
+        raw_material_id: rm.id,
+        raw_material_code: rm.code,
+        raw_material_name: rm.name,
+        unit: rm.unit,
+        purchase_date: cutoverDate,
+        supplier_name: rm.supplier,
+        qty: rm.openQty,
+        total_cost_idr: rm.openCostIdr,
+        unit_cost_idr: unitCost,
+        avg_cost_after_idr: unitCost,
+        notes: 'Pembelian stok awal bulan periode operasional',
+        pic_name: 'Raka Pratama (Admin)',
+        created_by: adminId,
+        created_by_name: 'Raka Pratama (Admin)',
+        created_at: `${cutoverDate}T01:30:00.000Z`,
+      });
+      this.recalculateRawMaterialFifo(rm.id);
+    }
+    this.counters.set(`BBL:${cutoverDate}`, rawSeed.length);
+
+    // Seed Recipes (BOM) per 1 Pcs of each JCF Cake SKU -> auto-linked to Production!
+    const [cc, wc, tl, gl, tp, ch, mt, ts, lb, bx] = rawSeed.map((r) => r.id);
+    const seedRecipe = (productId: string, list: Array<[string, number]>) => {
+      this.productRecipes.set(
+        productId,
+        list.map(([raw_material_id, qty_per_unit]) => ({
+          id: crypto.randomUUID(),
+          raw_material_id,
+          qty_per_unit,
+        }))
+      );
+    };
+    seedRecipe(productsSeed[0].id, [[cc, 250], [wc, 150], [tl, 3], [gl, 75], [tp, 25], [bx, 1]]);
+    seedRecipe(productsSeed[1].id, [[cc, 220], [wc, 150], [tl, 3], [gl, 65], [ch, 90], [bx, 1]]);
+    seedRecipe(productsSeed[2].id, [[cc, 230], [wc, 150], [tl, 3], [gl, 70], [mt, 18], [bx, 1]]);
+    seedRecipe(productsSeed[3].id, [[cc, 45], [wc, 25], [tl, 1], [gl, 15], [ts, 1], [bx, 0.25]]);
+    seedRecipe(productsSeed[4].id, [[cc, 45], [wc, 30], [tl, 1], [gl, 22], [ts, 1], [bx, 0.25]]);
+    seedRecipe(productsSeed[5].id, [[cc, 120], [wc, 100], [gl, 35], [ch, 25], [bx, 1]]);
+    seedRecipe(productsSeed[6].id, [[cc, 120], [wc, 95], [gl, 30], [lb, 65], [bx, 1]]);
+    seedRecipe(productsSeed[7].id, [[cc, 160], [wc, 110], [tl, 2], [ch, 45], [ts, 2], [bx, 1]]);
+
+    // Opening Inventory Movements (cutover date: 1st of current month)
     const openingQty = [40, 28, 12, 80, 15, 30, 0, 18];
     productsSeed.forEach((p, idx) => {
       if (openingQty[idx] > 0) {
@@ -5488,8 +8937,8 @@ export class CheeseOpsStore {
       { order_id: po2.id, order_item_id: po2.items[1].id, product_id: productsSeed[1].id, qty: 10 },
     ], true);
 
-    // Shipment 3 -> PO3 draft ready for dispatch check
-    this.seedShipmentSync(shipCtx, outletsSeed[2].id, today, 'Arif Hidayat', 'Menunggu verifikasi QC gudang', [
+    // Shipment 3 -> PO3 draft (without auto-filled QC note)
+    this.seedShipmentSync(shipCtx, outletsSeed[2].id, today, 'Arif Hidayat', '', [
       { order_id: po3.id, order_item_id: po3.items[0].id, product_id: productsSeed[2].id, qty: 15 },
       { order_id: po3.id, order_item_id: po3.items[1].id, product_id: productsSeed[5].id, qty: 20 },
     ], false);
@@ -5672,6 +9121,9 @@ export class CheeseOpsStore {
         created_by: ctx.userId,
       });
     }
+    const createdBatch = this.batches.get(batchId)!;
+    const createdItems = Array.from(this.batchItems.values()).filter((i) => i.batch_id === batchId);
+    this.applyProductionMaterialConsumption(ctx, createdBatch, createdItems);
     this.appendAudit(ctx, 'post_production_batch', 'production_batches', batchId, null, { batch_no: batchNo }, notes);
   }
 

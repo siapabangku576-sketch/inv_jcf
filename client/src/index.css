@@ -1,69 +1,235 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 @layer base {
   :root {
-    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-    --wms-bg: #f1f5f9;
-    --wms-surface: #ffffff;
-    --wms-surface-muted: #f8fafc;
-    --wms-border: #e2e8f0;
-    --wms-navy: #0b1220;
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+    /* Foldline Plinth tokens adapted for Jakarta Cheese Factory ERP & WMS */
+    --plinth-ink: #1e1a16;
+    --plinth-dark: #1a1613;
+    --plinth-night: #2a211a;
+    --plinth-wall: #f4efe8;
+    --plinth-neutral: #ece5dc;
+    --plinth-surface: #ffffff;
+    --plinth-paper: #faf7f2;
+    --plinth-hairline: #ddd4c7;
+    --plinth-hairline-soft: #eae2d7;
+    --plinth-muted: #5e564c;
+    --plinth-error: #9c3a1f;
+    --plinth-accent: #c9921a;
+    --plinth-accent-hover: #b38014;
+    --plinth-accent-tint: #f8f1df;
+  }
+
+  html {
+    scrollbar-gutter: stable;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: var(--wms-bg);
-    color: #0f172a;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    background-color: var(--plinth-wall);
+    color: var(--plinth-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
   .font-mono {
     font-family: var(--font-mono);
+    letter-spacing: -0.015em;
+    font-variant-numeric: tabular-nums;
   }
 
-  /* Crisp subtle custom scrollbars for WMS tables & panels */
+  /* Accessible keyboard focus indicator (WCAG AA) */
+  :focus-visible {
+    outline: 2px solid var(--plinth-accent);
+    outline-offset: 2px;
+  }
+
   ::-webkit-scrollbar {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #cbd5e1;
+    background: #cec3b4;
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #94a3b8;
+    background: #8c7e6d;
   }
 }
 
-/* Harmonize legacy warm surface utility tokens into clean Enterprise WMS Slate palette */
-.bg-\[\#FAF8F4\] {
-  background-color: #f8fafc !important;
+/* Harmonize legacy surface and hairline utilities into Foldline Plinth stone-and-paper tokens */
+.bg-\[\#F6F5F1\],
+.bg-\[\#F1F5F9\] {
+  background-color: var(--plinth-wall) !important;
 }
-.bg-\[\#FCFBF8\] {
-  background-color: #f8fafc !important;
+.bg-\[\#FAF8F4\],
+.bg-\[\#FCFBF8\],
+.bg-\[\#FAF9F5\],
+.bg-\[\#FAF9F6\] {
+  background-color: var(--plinth-paper) !important;
+}
+.bg-\[\#F4F2EC\],
+.bg-\[\#F3F0E8\],
+.bg-\[\#F4F1E8\] {
+  background-color: var(--plinth-neutral) !important;
 }
 .border-\[\#E8E2D6\],
 .border-\[\#EFEAE0\],
 .border-\[\#E2DACB\],
 .border-\[\#DDD4C4\],
 .border-\[\#F0EAE0\],
-.border-\[\#E6DEC9\] {
-  border-color: #e2e8f0 !important;
+.border-\[\#E6DEC9\],
+.border-\[\#E8E4DA\],
+.border-\[\#E5E0D5\],
+.border-\[\#DDD7C9\] {
+  border-color: var(--plinth-hairline) !important;
 }
 .divide-\[\#F3EFE6\] > :not(:last-child),
 .divide-\[\#EFEAE0\] > :not(:last-child),
-.divide-\[\#F6F2EA\] > :not(:last-child) {
-  border-color: #f1f5f9 !important;
+.divide-\[\#F6F2EA\] > :not(:last-child),
+.divide-\[\#EFECE4\] > :not(:last-child),
+.divide-\[\#F1EEE7\] > :not(:last-child) {
+  border-color: var(--plinth-hairline-soft) !important;
+}
+
+/* Plinth flat surface restraint: soften floating card shadows into crisp 1px hairlines */
+main .rounded-2xl.border,
+main .rounded-3xl.border {
+  box-shadow: none;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Crisp A4 Print Stylesheet for Surat Jalan & Operational Reports */
+/* Motion 1: subtle, purposeful state transitions only */
+@keyframes wms-backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes wms-popup-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes wms-popup-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes wms-toast-enter {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ds-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes ds-pulse-ring {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.03);
+  }
+}
+
+.ds-shimmer {
+  animation: ds-shimmer 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.ds-pulse-ring {
+  animation: ds-pulse-ring 2.2s ease-in-out infinite;
+}
+
+.wms-backdrop-enter {
+  animation: wms-backdrop-enter 140ms ease-out both;
+}
+
+.wms-popup-enter {
+  animation: wms-popup-enter 160ms ease-out both;
+}
+
+.wms-icon-pop {
+  opacity: 1;
+}
+
+.wms-popup-progress {
+  transform-origin: left center;
+  animation: wms-popup-progress 2200ms linear forwards;
+}
+
+.wms-toast-enter {
+  animation: wms-toast-enter 160ms ease-out both;
+}
+
+@layer components {
+  main table tbody tr {
+    transition: background-color 120ms ease;
+  }
+
+  main table tbody tr:hover {
+    background-color: rgba(236, 229, 220, 0.45);
+  }
+
+  main button:not(:disabled) {
+    cursor: pointer;
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 @media print {
   @page {
     size: A4 portrait;

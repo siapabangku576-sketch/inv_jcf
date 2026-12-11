@@ -5,6 +5,26 @@ import { createApp } from './app.ts';
 import { CheeseOpsStore } from './store.ts';
 import { assertProductionConfig, safeLog } from './security.ts';
 
+// Load local .env file automatically (zero extra dependency; does not overwrite existing shell env)
+const envPath = path.resolve(process.cwd(), '.env');
+if (fs.existsSync(envPath)) {
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key && !(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
 assertProductionConfig();
 
 const uploadsDir = path.resolve(process.cwd(), 'data', 'uploads');

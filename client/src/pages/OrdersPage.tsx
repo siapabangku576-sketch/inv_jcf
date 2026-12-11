@@ -12,8 +12,6 @@ import {
   PackageCheck,
   Pencil,
   Plus,
-  Search,
-  Sparkles,
   Trash2,
   Truck,
   XCircle,
@@ -38,6 +36,8 @@ import {
   OrderStatusBadge,
   PaginationBar,
   ProgressBar,
+  SearchInput,
+  SingleSelect,
   useToast,
 } from '../components/UiPrimitives.tsx';
 
@@ -128,13 +128,12 @@ function MiniShopeeStepper({ order }: { order: OrderWithProgress }) {
             <React.Fragment key={lbl}>
               <div className="flex flex-col items-center">
                 <div
-                  className={`flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold transition ${
-                    isCurrent
-                      ? 'bg-emerald-600 text-white ring-3 ring-emerald-100'
-                      : done
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-slate-200 text-slate-400'
-                  }`}
+                  className={`flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold transition ${isCurrent
+                    ? 'bg-emerald-600 text-white ring-3 ring-emerald-100'
+                    : done
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-200 text-slate-400'
+                    }`}
                   title={lbl}
                 >
                   {done ? <Check className="h-2.5 w-2.5" /> : idx + 1}
@@ -142,9 +141,8 @@ function MiniShopeeStepper({ order }: { order: OrderWithProgress }) {
               </div>
               {idx < labels.length - 1 && (
                 <div
-                  className={`h-0.5 flex-1 ${
-                    idx < stage ? 'bg-blue-600' : 'bg-slate-200'
-                  }`}
+                  className={`h-0.5 flex-1 ${idx < stage ? 'bg-blue-600' : 'bg-slate-200'
+                    }`}
                 />
               )}
             </React.Fragment>
@@ -235,7 +233,7 @@ function ShopeeOrderTracker({ order }: { order: OrderWithProgress }) {
     <div className="space-y-5">
       {/* Shopee-Style 5-Step Horizontal Progress Stepper */}
       {!order.cancelled_at ? (
-        <div className="rounded-2xl border border-slate-200 bg-gradient-to-b from-slate-50 to-white p-5">
+        <div className="rounded-xl border border-[#DDD4C7] bg-[#FAF7F2] p-5">
           <div className="flex items-start justify-between gap-1 overflow-x-auto pb-1">
             {steps.map((s, idx) => {
               const Icon = s.icon;
@@ -244,24 +242,22 @@ function ShopeeOrderTracker({ order }: { order: OrderWithProgress }) {
                 <React.Fragment key={s.label}>
                   <div className="flex min-w-[92px] flex-1 flex-col items-center text-center">
                     <div
-                      className={`flex h-11 w-11 items-center justify-center rounded-full border-2 transition ${
-                        isCurrent
-                          ? 'border-emerald-500 bg-emerald-600 text-white shadow-md shadow-emerald-600/25 ring-4 ring-emerald-100'
-                          : s.done
-                            ? 'border-blue-600 bg-blue-600 text-white'
-                            : 'border-slate-200 bg-white text-slate-400'
-                      }`}
+                      className={`flex h-11 w-11 items-center justify-center rounded-full border-2 transition ${isCurrent
+                        ? 'border-emerald-500 bg-emerald-600 text-white shadow-md shadow-emerald-600/25 ring-4 ring-emerald-100'
+                        : s.done
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-400'
+                        }`}
                     >
                       <Icon className="h-5 w-5" />
                     </div>
                     <p
-                      className={`mt-2 text-[11px] font-bold leading-tight ${
-                        isCurrent
-                          ? 'text-emerald-700'
-                          : s.done
-                            ? 'text-slate-900'
-                            : 'text-slate-400'
-                      }`}
+                      className={`mt-2 text-[11px] font-bold leading-tight ${isCurrent
+                        ? 'text-emerald-700'
+                        : s.done
+                          ? 'text-slate-900'
+                          : 'text-slate-400'
+                        }`}
                     >
                       {s.label}
                     </p>
@@ -272,9 +268,8 @@ function ShopeeOrderTracker({ order }: { order: OrderWithProgress }) {
                   {idx < steps.length - 1 && (
                     <div className="mt-5 hidden h-0.5 w-8 shrink-0 sm:block lg:w-12">
                       <div
-                        className={`h-full rounded-full ${
-                          idx < stage ? 'bg-blue-600' : 'bg-slate-200'
-                        }`}
+                        className={`h-full rounded-full ${idx < stage ? 'bg-blue-600' : 'bg-slate-200'
+                          }`}
                       />
                     </div>
                   )}
@@ -316,13 +311,12 @@ function ShopeeOrderTracker({ order }: { order: OrderWithProgress }) {
                 {/* Left Timestamp Column (Shopee-style date & hour) */}
                 <div className="w-24 shrink-0 pt-0.5 text-right sm:w-28">
                   <p
-                    className={`font-mono text-xs font-extrabold tabular-nums ${
-                      isLatest
-                        ? isDanger
-                          ? 'text-rose-600'
-                          : 'text-emerald-700'
-                        : 'text-slate-700'
-                    }`}
+                    className={`font-mono text-xs font-extrabold tabular-nums ${isLatest
+                      ? isDanger
+                        ? 'text-rose-600'
+                        : 'text-emerald-700'
+                      : 'text-slate-700'
+                      }`}
                   >
                     {formatWibClockOnly(evt.timestamp)}
                   </p>
@@ -334,13 +328,12 @@ function ShopeeOrderTracker({ order }: { order: OrderWithProgress }) {
                 {/* Vertical Track + Dot */}
                 <div className="relative flex flex-col items-center">
                   <div
-                    className={`z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-2 ${
-                      isLatest
-                        ? isDanger
-                          ? 'border-rose-500 bg-rose-600 text-white ring-4 ring-rose-100'
-                          : 'border-emerald-500 bg-emerald-600 text-white ring-4 ring-emerald-100'
-                        : 'border-slate-200 bg-slate-50 text-slate-500'
-                    }`}
+                    className={`z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-2 ${isLatest
+                      ? isDanger
+                        ? 'border-rose-500 bg-rose-600 text-white ring-4 ring-rose-100'
+                        : 'border-emerald-500 bg-emerald-600 text-white ring-4 ring-emerald-100'
+                      : 'border-slate-200 bg-slate-50 text-slate-500'
+                      }`}
                   >
                     <Icon className="h-3.5 w-3.5" />
                   </div>
@@ -351,23 +344,21 @@ function ShopeeOrderTracker({ order }: { order: OrderWithProgress }) {
 
                 {/* Event Content Card */}
                 <div
-                  className={`min-w-0 flex-1 rounded-xl border px-3.5 py-2.5 ${
-                    isLatest
-                      ? isDanger
-                        ? 'border-rose-200 bg-rose-50/50'
-                        : 'border-emerald-200 bg-emerald-50/40'
-                      : 'border-slate-100 bg-slate-50/50'
-                  }`}
+                  className={`min-w-0 flex-1 rounded-xl border px-3.5 py-2.5 ${isLatest
+                    ? isDanger
+                      ? 'border-rose-200 bg-rose-50/50'
+                      : 'border-emerald-200 bg-emerald-50/40'
+                    : 'border-slate-100 bg-slate-50/50'
+                    }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p
-                      className={`text-xs font-extrabold ${
-                        isLatest
-                          ? isDanger
-                            ? 'text-rose-800'
-                            : 'text-emerald-900'
-                          : 'text-slate-800'
-                      }`}
+                      className={`text-xs font-extrabold ${isLatest
+                        ? isDanger
+                          ? 'text-rose-800'
+                          : 'text-emerald-900'
+                        : 'text-slate-800'
+                        }`}
                     >
                       {evt.title}
                     </p>
@@ -445,6 +436,7 @@ export function OrdersPage() {
   const [submitting, setSubmitting] = useState(false);
 
   // Cancel state
+  const [orderView, setOrderView] = useState<'active' | 'archived' | 'cancelled'>('active');
   const [cancelReason, setCancelReason] = useState('');
   const [cancelling, setCancelling] = useState(false);
 
@@ -454,6 +446,7 @@ export function OrdersPage() {
       const qs = new URLSearchParams({
         page: String(page),
         pageSize: String(pageSize),
+        view: statusFilter ? 'all' : orderView,
         ...(search ? { search } : {}),
         ...(outletFilter ? { outletId: outletFilter } : {}),
         ...(statusFilter ? { status: statusFilter } : {}),
@@ -466,7 +459,7 @@ export function OrdersPage() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, search, outletFilter, statusFilter, createdByFilter]);
+  }, [page, pageSize, orderView, search, outletFilter, statusFilter, createdByFilter]);
 
   useEffect(() => {
     void Promise.all([
@@ -573,7 +566,7 @@ export function OrdersPage() {
         body: {
           requested_delivery_date: editTarget.requested_delivery_date,
           notes: editNotes || null,
-          reason: editReason.trim(),
+          reason: editReason.trim() || 'Pembaruan pesanan cabang',
           items: editItems.map((i) => ({
             product_id: i.product_id,
             ordered_qty: Number(i.ordered_qty),
@@ -583,7 +576,7 @@ export function OrdersPage() {
       pushToast({
         type: 'success',
         title: `PO ${updated.order_no} berhasil diperbarui`,
-        description: 'Perubahan sebelum/sesudah dan alasan telah dicatat ke audit log.',
+        description: 'Riwayat perubahan otomatis tercatat di audit log.',
       });
       setEditTarget(null);
       if (detailOrder?.id === updated.id) setDetailOrder(updated);
@@ -700,7 +693,7 @@ export function OrdersPage() {
               setFormError(null);
               setCreateOpen(true);
             }}
-            className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700"
+            className="inline-flex items-center gap-2 rounded-lg bg-[#C9921A] px-4 py-2.5 text-sm font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014]"
           >
             <Plus className="h-4 w-4" /> Buat PO Baru
           </button>
@@ -729,73 +722,103 @@ export function OrdersPage() {
         </div>
       </div>
 
+      {/* Active vs Archive Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-2xs">
+          {[
+            { id: 'active' as const, label: 'Pesanan Aktif' },
+            { id: 'archived' as const, label: 'Arsip Terkirim' },
+            { id: 'cancelled' as const, label: 'Dibatalkan' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setOrderView(t.id);
+                setStatusFilter('');
+                setSearchParams({});
+                setPage(1);
+              }}
+              className={`rounded-lg px-4 py-2 text-xs font-bold transition ${orderView === t.id && !statusFilter
+                ? 'bg-[#141619] text-[#F4C954] shadow-2xs'
+                : 'text-slate-600 hover:bg-slate-100'
+                }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-slate-500">
+          {orderView === 'active'
+            ? 'PO berstatus Terkirim otomatis pindah ke tab Arsip Terkirim.'
+            : orderView === 'archived'
+              ? 'Menampilkan arsip seluruh PO yang telah terkirim penuh.'
+              : 'PO dibatalkan otomatis mengembalikan stok terpesan ke Gudang Pusat.'}
+        </span>
+      </div>
+
       {/* Filters Toolbar */}
       <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-        <div className="relative min-w-[200px] flex-1">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Cari no PO, outlet, produk, atau nama penginput..."
-            className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-sm outline-none transition focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-500/15"
-          />
-        </div>
-        <select
-          aria-label="Filter outlet"
+        <SearchInput
+          value={search}
+          onChange={(v) => {
+            setSearch(v);
+            setPage(1);
+          }}
+          placeholder="Cari no PO, outlet, produk, atau nama penginput..."
+          resultCount={orders?.total}
+          className="min-w-[240px] flex-1"
+        />
+        <SingleSelect
+          ariaLabel="Filter outlet"
+          prefixLabel="Outlet"
+          className="min-w-[195px]"
           value={outletFilter}
-          onChange={(e) => {
-            setOutletFilter(e.target.value);
+          onChange={(v) => {
+            setOutletFilter(v);
             setPage(1);
           }}
-          className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 outline-none focus:border-blue-500"
-        >
-          <option value="">Semua Outlet</option>
-          {outlets.map((o) => (
-            <option key={o.id} value={o.id}>
-              {o.code} — {o.name}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="Filter penginput PO"
+          options={[
+            { value: '', label: 'Semua Outlet' },
+            ...outlets.map((o) => ({ value: o.id, label: o.name, badge: o.code })),
+          ]}
+        />
+        <SingleSelect
+          ariaLabel="Filter penginput PO"
+          prefixLabel="Penginput"
+          className="min-w-[195px]"
           value={createdByFilter}
-          onChange={(e) => {
-            setCreatedByFilter(e.target.value);
+          onChange={(v) => {
+            setCreatedByFilter(v);
             setPage(1);
           }}
-          className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 outline-none focus:border-blue-500"
-        >
-          <option value="">Semua Penginput</option>
-          {usersDir.map((u) => (
-            <option key={u.user_id} value={u.user_id}>
-              {u.full_name}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="Filter status"
+          options={[
+            { value: '', label: 'Semua Penginput' },
+            ...usersDir.map((u) => ({ value: u.user_id, label: u.full_name })),
+          ]}
+        />
+        <SingleSelect
+          ariaLabel="Filter status"
+          prefixLabel="Status"
+          className="min-w-[195px]"
           value={statusFilter}
-          onChange={(e) => {
-            const v = e.target.value as OrderOperationalStatus | '';
+          onChange={(val) => {
+            const v = val as OrderOperationalStatus | '';
             setStatusFilter(v);
             setPage(1);
             if (v) setSearchParams({ status: v });
             else setSearchParams({});
           }}
-          className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 outline-none focus:border-blue-500"
-        >
-          <option value="">Semua Status</option>
-          <option value="Menunggu produksi">Menunggu produksi</option>
-          <option value="Produksi">Produksi</option>
-          <option value="Siap dikirim">Siap dikirim</option>
-          <option value="Parsial">Parsial</option>
-          <option value="Terkirim">Terkirim</option>
-          <option value="Dibatalkan">Dibatalkan</option>
-        </select>
+          options={[
+            { value: '', label: 'Semua Status' },
+            { value: 'Menunggu produksi', label: 'Menunggu produksi', dotColor: 'slate' },
+            { value: 'Produksi', label: 'Produksi', dotColor: 'sky' },
+            { value: 'Siap dikirim', label: 'Siap dikirim', dotColor: 'amber' },
+            { value: 'Parsial', label: 'Parsial', dotColor: 'gold' },
+            { value: 'Terkirim', label: 'Terkirim', dotColor: 'emerald' },
+            { value: 'Dibatalkan', label: 'Dibatalkan', dotColor: 'rose' },
+          ]}
+        />
       </div>
 
       {/* WMS Table */}
@@ -814,7 +837,7 @@ export function OrdersPage() {
                 <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   <tr>
                     <th className="px-4 py-3">Nomor PO &amp; Outlet</th>
-                    <th className="px-4 py-3">Progres Pelacakan (Live WIB)</th>
+                    <th className="px-4 py-3">Progres Pelacakan</th>
                     <th className="px-4 py-3">Diinput Oleh</th>
                     <th className="px-4 py-3 text-right">Qty (Pesan/Siap/Kirim)</th>
                     <th className="px-4 py-3">Status</th>
@@ -834,11 +857,10 @@ export function OrdersPage() {
                             {o.order_no}
                           </button>
                           <span
-                            className={`rounded px-1.5 py-0.2 text-[9px] font-bold ${
-                              o.order_source === 'branch'
-                                ? 'bg-blue-50 text-blue-700'
-                                : 'bg-slate-100 text-slate-600'
-                            }`}
+                            className={`rounded px-1.5 py-0.2 text-[9px] font-bold ${o.order_source === 'branch'
+                              ? 'bg-blue-50 text-blue-700'
+                              : 'bg-slate-100 text-slate-600'
+                              }`}
                           >
                             {o.order_source === 'branch' ? 'Req Cabang' : 'Manual Pusat'}
                           </span>
@@ -869,6 +891,9 @@ export function OrdersPage() {
                           name={o.created_by_name}
                           role={o.created_by_role}
                           updatedByName={o.updated_by_name}
+                          entityTable="orders"
+                          entityId={o.id}
+                          entityLabel={o.order_no}
                         />
                       </td>
                       <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
@@ -972,10 +997,10 @@ export function OrdersPage() {
                 onChange={(e) => setOutletId(e.target.value)}
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-500"
               >
-                <option value="">— Pilih Outlet Aktif —</option>
+                <option value="">Pilih Outlet Aktif</option>
                 {activeOutlets.map((o) => (
                   <option key={o.id} value={o.id}>
-                    {o.code} — {o.name}
+                    {o.code} - {o.name}
                   </option>
                 ))}
               </select>
@@ -1044,7 +1069,7 @@ export function OrdersPage() {
                     }}
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
                   >
-                    <option value="">— Pilih Produk Kue —</option>
+                    <option value="">Pilih Produk Kue</option>
                     {products.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name} ({p.base_unit})
@@ -1100,7 +1125,7 @@ export function OrdersPage() {
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              className="rounded-lg bg-[#C9921A] px-5 py-2 text-sm font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014] disabled:opacity-50"
             >
               {submitting ? 'Menyimpan PO...' : 'Simpan Pesanan (PO)'}
             </button>
@@ -1112,7 +1137,7 @@ export function OrdersPage() {
       <Modal
         open={Boolean(detailOrder)}
         onClose={() => setDetailOrder(null)}
-        title={`Lacak Pesanan — ${detailOrder?.order_no ?? ''}`}
+        title={`Lacak Pesanan: ${detailOrder?.order_no ?? ''}`}
         subtitle={
           detailOrder
             ? `[${detailOrder.outlet_code}] ${detailOrder.outlet_name} · Dibuat ${formatJakartaDateTime(detailOrder.created_at)} oleh ${detailOrder.created_by_name}`
@@ -1128,22 +1153,20 @@ export function OrdersPage() {
                 <button
                   type="button"
                   onClick={() => setDetailTab('tracking')}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-bold transition ${
-                    detailTab === 'tracking'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-bold transition ${detailTab === 'tracking'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                    }`}
                 >
                   <MapPin className="h-3.5 w-3.5" /> Lacak Progres ({detailOrder.timeline?.length ?? 0})
                 </button>
                 <button
                   type="button"
                   onClick={() => setDetailTab('items')}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-bold transition ${
-                    detailTab === 'items'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-bold transition ${detailTab === 'items'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                    }`}
                 >
                   <Package className="h-3.5 w-3.5" /> Rincian SKU ({detailOrder.items.length})
                 </button>
@@ -1188,7 +1211,7 @@ export function OrdersPage() {
                       <div>
                         <p className="text-sm font-bold text-slate-900">{item.product_name}</p>
                         <p className="font-mono text-xs text-slate-400">
-                          {item.product_sku || '—'}
+                          {item.product_sku || '-'}
                           {(item.allocated_from_production_qty ?? 0) > 0 || (item.allocated_from_stock_qty ?? 0) > 0 ? (
                             <span className="ml-2 font-sans text-[11px] text-slate-500">
                               (Produksi: <strong>{item.allocated_from_production_qty ?? 0}</strong> · Stok Gudang: <strong className="text-emerald-700">{item.allocated_from_stock_qty ?? 0}</strong>)
@@ -1294,21 +1317,6 @@ export function OrdersPage() {
             />
           </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-700">
-              Alasan Perubahan * (wajib minimal 5 karakter, tercatat di timeline &amp; audit log)
-            </label>
-            <textarea
-              required
-              minLength={5}
-              rows={2}
-              value={editReason}
-              onChange={(e) => setEditReason(e.target.value)}
-              placeholder="Contoh: Tambahan permintaan dari kepala cabang untuk akhir pekan"
-              className="mt-1 w-full rounded-xl border border-slate-300 p-2.5 text-sm"
-            />
-          </div>
-
           {editError && (
             <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-800">
               {editError}
@@ -1325,8 +1333,8 @@ export function OrdersPage() {
             </button>
             <button
               type="submit"
-              disabled={editSubmitting || editReason.trim().length < 5}
-              className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              disabled={editSubmitting}
+              className="rounded-lg bg-[#C9921A] px-5 py-2 text-xs font-bold text-[#1E1A16] transition-colors hover:bg-[#B38014] disabled:opacity-50"
             >
               {editSubmitting ? 'Menyimpan...' : 'Simpan Perubahan PO'}
             </button>
@@ -1338,7 +1346,7 @@ export function OrdersPage() {
       <Modal
         open={Boolean(fulfillTarget)}
         onClose={() => setFulfillTarget(null)}
-        title={`Penuhi Pesanan dari Stok Gudang — ${fulfillTarget?.order_no ?? ''}`}
+        title={`Penuhi Pesanan dari Stok Gudang: ${fulfillTarget?.order_no ?? ''}`}
         subtitle="Ambil langsung dari stok bebas gudang yang sudah ready tanpa harus menunggu batch produksi baru."
         maxWidth="max-w-2xl"
       >
@@ -1347,7 +1355,7 @@ export function OrdersPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950">
               <div>
                 <p className="font-bold">
-                  {fulfillTarget.outlet_code} — {fulfillTarget.outlet_name}
+                  {fulfillTarget.outlet_code} - {fulfillTarget.outlet_name}
                 </p>
                 <p className="text-emerald-800">
                   Sisa kebutuhan pesanan: <strong className="font-mono">{fulfillTarget.total_remaining_production}</strong> unit
@@ -1367,7 +1375,7 @@ export function OrdersPage() {
                 }}
                 className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-800"
               >
-                <Sparkles className="h-3.5 w-3.5" /> Isi Otomatis dari Stok Bebas
+                <CheckCircle2 className="h-3.5 w-3.5" /> Isi Otomatis dari Stok Bebas
               </button>
             </div>
 
@@ -1486,7 +1494,7 @@ export function OrdersPage() {
         open={Boolean(cancelTarget)}
         onClose={() => setCancelTarget(null)}
         title={`Batalkan ${cancelTarget?.order_no ?? ''}`}
-        subtitle="Pembatalan tidak menghapus histori dan tercatat di timeline & audit log."
+        subtitle="Qty yang sudah dialokasikan ke PO ini otomatis dikembalikan menjadi Stok Bebas di Gudang Pusat."
         maxWidth="max-w-md"
       >
         <form onSubmit={handleCancelOrder} className="space-y-4">

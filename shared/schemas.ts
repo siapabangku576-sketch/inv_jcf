@@ -93,7 +93,7 @@ export const createOrderSchema = z
 export const updateOrderSchema = z.object({
   requested_delivery_date: isoDateSchema.optional().nullable(),
   notes: z.string().trim().max(500).optional().nullable(),
-  reason: z.string().trim().min(5, 'Alasan perubahan wajib minimal 5 karakter').max(300),
+  reason: z.string().trim().max(300).optional().default('Pembaruan pesanan'),
   items: z
     .array(
       z.object({
@@ -171,6 +171,15 @@ export const postProductionBatchSchema = z.object({
     )
     .optional()
     .default([]),
+  material_overrides: z
+    .array(
+      z.object({
+        raw_material_id: z.string().uuid(),
+        qty_used: nonNegativeQtySchema,
+        notes: z.string().trim().max(250).optional().nullable(),
+      })
+    )
+    .optional(),
 });
 
 export const masterUpdateBatchSchema = z.object({
@@ -178,7 +187,7 @@ export const masterUpdateBatchSchema = z.object({
   production_time: wibTimeSchema.optional(),
   pic_name_snapshot: z.string().trim().min(2).max(100).optional(),
   notes: z.string().trim().max(500).optional().nullable(),
-  reason: z.string().trim().min(5, 'Alasan perubahan Master minimal 5 karakter').max(300),
+  reason: z.string().trim().max(300).optional().default('Pembaruan batch produksi'),
   items: z
     .array(
       z.object({
@@ -234,7 +243,26 @@ export const masterUpdateShipmentSchema = z.object({
   pic_name_snapshot: z.string().trim().min(2).max(100).optional(),
   additional_notes: z.string().trim().max(500).optional().nullable(),
   received_by_name: z.string().trim().max(100).optional().nullable(),
-  reason: z.string().trim().min(5, 'Alasan perubahan Master minimal 5 karakter').max(300),
+  reason: z.string().trim().max(300).optional().default('Pembaruan Surat Jalan'),
+});
+
+export const updateDraftShipmentSchema = z.object({
+  shipment_date: isoDateSchema.optional(),
+  pic_name_snapshot: z.string().trim().min(2, 'Nama PIC pengirim wajib diisi').max(100).optional(),
+  additional_notes: z.string().trim().max(500).optional().nullable(),
+  dispatch_immediately: z.boolean().optional().default(false),
+  items: z
+    .array(
+      z.object({
+        order_id: z.string().uuid(),
+        order_item_id: z.string().uuid(),
+        product_id: z.string().uuid(),
+        qty: positiveQtySchema,
+      })
+    )
+    .min(1, 'Minimal 1 item pada Surat Jalan')
+    .max(200)
+    .optional(),
 });
 
 export const markDeliveredSchema = z.object({
@@ -265,6 +293,10 @@ export const updateSettingsSchema = z.object({
     .optional(),
   adjustment_approval_threshold: z.coerce.number().min(1).max(100_000).optional(),
   require_receiver_signature_on_print: z.boolean().optional(),
+  raw_material_categories: z.array(z.string().trim().min(2).max(60)).min(1).max(60).optional(),
+  product_units: z.array(z.string().trim().min(1).max(24)).min(1).max(40).optional(),
+  reject_reasons: z.array(z.string().trim().min(3).max(120)).min(1).max(60).optional(),
+  outlet_areas: z.array(z.string().trim().min(2).max(60)).min(1).max(60).optional(),
 });
 
 // =========================================================================
@@ -367,8 +399,26 @@ export const outletRecordStockUsageSchema = z.object({
 });
 
 export const outletReceiveShipmentSchema = z.object({
-  received_by_name: z.string().trim().min(2, 'Nama penerima wajib diisi').max(100),
+  received_by_name: z.string().trim().max(100).optional(),
   notes: z.string().trim().max(300).optional().nullable(),
+});
+
+export const outletStockOpnameSchema = z.object({
+  business_date: isoDateSchema,
+  notes: z.string().trim().max(300).optional().nullable(),
+  items: z
+    .array(
+      z.object({
+        product_id: z.string().uuid('Produk wajib dipilih'),
+        physical_qty: nonNegativeQtySchema,
+      })
+    )
+    .min(1, 'Minimal 1 produk wajib diisi saat Stock Opname')
+    .max(200)
+    .refine(
+      (items) => new Set(items.map((i) => i.product_id)).size === items.length,
+      { message: 'Produk tidak boleh duplikat dalam satu Stock Opname' }
+    ),
 });
 
 // =========================================================================
@@ -404,6 +454,8 @@ export const DATABASE_EXPORT_DATASET_IDS = [
   'shipments',
   'branch_summary',
   'branch_movements',
+  'raw_materials',
+  'raw_material_usage',
   'products',
   'outlets',
   'users',
@@ -416,6 +468,133 @@ export const databaseExportRequestSchema = z.object({
     .min(1, 'Pilih minimal 1 jenis laporan untuk diunduh'),
   dateFrom: isoDateSchema,
   dateTo: isoDateSchema,
-  format: z.enum(['excel', 'csv']).optional().default('excel'),
+  timeFrom: wibTimeSchema.optional(),
+  timeTo: wibTimeSchema.optional(),
+  format: z.enum(['excel', 'pdf', 'csv']).optional().default('pdf'),
+  paperSize: z
+    .enum(['A4_PORTRAIT', 'A4_LANDSCAPE', 'F4_LANDSCAPE', 'LETTER_LANDSCAPE'])
+    .optional()
+    .default('A4_LANDSCAPE'),
   reportTitle: z.string().trim().max(120).optional(),
+});
+
+// =========================================================================
+// COURIER / PENGIRIM SCHEMAS
+// =========================================================================
+export const createCourierSchema = z.object({
+  name: z.string().trim().min(2, 'Nama pengirim minimal 2 karakter').max(100),
+  phone: z.string().trim().max(40).optional().nullable(),
+  vehicle: z.string().trim().max(80).optional().nullable(),
+  notes: z.string().trim().max(200).optional().nullable(),
+});
+
+export const updateCourierSchema = z.object({
+  name: z.string().trim().min(2, 'Nama pengirim minimal 2 karakter').max(100).optional(),
+  phone: z.string().trim().max(40).optional().nullable(),
+  vehicle: z.string().trim().max(80).optional().nullable(),
+  notes: z.string().trim().max(200).optional().nullable(),
+  is_active: z.boolean().optional(),
+});
+
+// =========================================================================
+// RAW MATERIALS, PURCHASES (AVERAGE COST), BOM RECIPES & USAGE SCHEMAS
+// =========================================================================
+export const rawMaterialUnitSchema = z.enum(['gram', 'ml', 'pcs', 'butir', 'kg', 'liter']);
+
+export const createRawMaterialSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(2, 'Kode bahan minimal 2 karakter')
+    .max(24)
+    .regex(/^[A-Za-z0-9_-]+$/, 'Kode bahan hanya boleh huruf, angka, tanda - atau _'),
+  name: z.string().trim().min(2, 'Nama bahan baku minimal 2 karakter').max(120),
+  category: z.string().trim().min(2, 'Kategori bahan wajib diisi').max(60),
+  unit: rawMaterialUnitSchema,
+  minimum_stock: nonNegativeQtySchema.default(0),
+  opening_stock: nonNegativeQtySchema.optional().default(0),
+  opening_total_cost_idr: z.coerce.number().min(0).max(1_000_000_000).optional().default(0),
+});
+
+export const updateRawMaterialSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  category: z.string().trim().min(2).max(60).optional(),
+  unit: rawMaterialUnitSchema.optional(),
+  minimum_stock: nonNegativeQtySchema.optional(),
+  is_active: z.boolean().optional(),
+});
+
+export const recordRawMaterialPurchaseSchema = z.object({
+  raw_material_id: z.string().uuid('Bahan baku wajib dipilih'),
+  purchase_date: isoDateSchema,
+  supplier_name: z.string().trim().max(120).optional().nullable(),
+  qty: positiveQtySchema,
+  total_cost_idr: z.coerce
+    .number()
+    .finite()
+    .positive('Total harga pembelian (Rp) harus lebih dari 0')
+    .max(10_000_000_000),
+  notes: z.string().trim().max(300).optional().nullable(),
+});
+
+export const recordRawMaterialPurchaseBatchSchema = z.object({
+  purchase_date: isoDateSchema,
+  supplier_name: z.string().trim().max(120).optional().nullable(),
+  notes: z.string().trim().max(300).optional().nullable(),
+  items: z
+    .array(
+      z.object({
+        raw_material_id: z.string().uuid('Bahan baku wajib dipilih'),
+        qty: positiveQtySchema,
+        total_cost_idr: z.coerce
+          .number()
+          .finite()
+          .positive('Total harga pembelian (Rp) per bahan harus lebih dari 0')
+          .max(10_000_000_000),
+        notes: z.string().trim().max(250).optional().nullable(),
+      })
+    )
+    .min(1, 'Minimal 1 bahan baku wajib diisi pada pembelian')
+    .max(50, 'Maksimal 50 bahan baku dalam satu nota pembelian'),
+});
+
+export const recordRawMaterialUsageSchema = z.object({
+  raw_material_id: z.string().uuid('Bahan baku wajib dipilih'),
+  usage_date: isoDateSchema,
+  usage_type: z.enum(['manual_out', 'waste', 'adjustment_in']),
+  qty: positiveQtySchema,
+  notes: z.string().trim().min(3, 'Catatan pemakaian/penyesuaian minimal 3 karakter').max(300),
+});
+
+export const saveProductRecipeSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        raw_material_id: z.string().uuid('Bahan baku tidak valid'),
+        qty_per_unit: positiveQtySchema,
+      })
+    )
+    .max(80)
+    .refine(
+      (items) => new Set(items.map((i) => i.raw_material_id)).size === items.length,
+      { message: 'Bahan baku duplikat dalam satu resep tidak diizinkan' }
+    ),
+});
+
+export const rawMaterialStockOpnameSchema = z.object({
+  business_date: isoDateSchema,
+  notes: z.string().trim().max(300).optional().nullable(),
+  items: z
+    .array(
+      z.object({
+        raw_material_id: z.string().uuid('Bahan baku tidak valid'),
+        physical_qty: nonNegativeQtySchema,
+      })
+    )
+    .min(1, 'Minimal 1 bahan baku wajib diisi untuk Stock Opname')
+    .max(200)
+    .refine(
+      (items) => new Set(items.map((i) => i.raw_material_id)).size === items.length,
+      { message: 'Bahan baku duplikat dalam satu Stock Opname tidak diizinkan' }
+    ),
 });

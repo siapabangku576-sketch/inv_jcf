@@ -175,7 +175,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
           if (payload.actor_user_id !== user.user_id) {
             pushToast({
               type: 'info',
-              title: `Update Live · ${payload.actor_name}`,
+              mode: 'toast',
+              title: `Pembaruan · ${payload.actor_name}`,
               description: payload.summary,
             });
           }
@@ -210,14 +211,15 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
               if (!window.location.pathname.startsWith('/chat')) {
                 const preview =
                   payload.message.message_type === 'voice'
-                    ? '🎤 Pesan suara (VN)'
+                    ? 'Pesan suara (VN)'
                     : payload.message.message_type === 'image'
-                      ? '🖼️ Mengirim gambar'
+                      ? 'Mengirim gambar'
                       : payload.message.message_type === 'file'
-                        ? `📎 ${payload.message.attachment?.file_name || 'Lampiran file'}`
+                        ? `Lampiran: ${payload.message.attachment?.file_name || 'File'}`
                         : payload.message.content;
                 pushToast({
                   type: 'info',
+                  mode: 'toast',
                   title: `Pesan baru dari ${payload.message.sender_name}`,
                   description: preview.slice(0, 80),
                 });
@@ -298,8 +300,17 @@ export function useRealtimeData(entities: RealtimeEntity[], onRefresh: () => voi
 
   useEffect(() => {
     const list = key.split(',').filter(Boolean) as RealtimeEntity[];
-    return subscribeDataChange(list, () => {
-      cbRef.current();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = subscribeDataChange(list, () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        cbRef.current();
+      }, 220);
     });
+    return () => {
+      unsub();
+      if (timer) clearTimeout(timer);
+    };
   }, [key, subscribeDataChange]);
 }
