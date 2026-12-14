@@ -108,7 +108,6 @@ export function ReportsPage() {
   const canDatabaseExport = can('reports:database_export');
 
   const today = getJakartaDateParts().isoDate;
-  const [tab, setTab] = useState<ReportTab>(isMaster ? 'master_executive' : 'orders');
   const [selectedTabs, setSelectedTabs] = useState<ReportTab[]>([
     isMaster ? 'master_executive' : 'orders',
   ]);
@@ -120,7 +119,6 @@ export function ReportsPage() {
   const [createdByFilter, setCreatedByFilter] = useState('');
   const [usersDir, setUsersDir] = useState<UserDirectoryItem[]>([]);
 
-  const [report, setReport] = useState<ReportPayload | null>(null);
   const [reportsByTab, setReportsByTab] = useState<Partial<Record<ReportTab, ReportPayload>>>({});
   const [loading, setLoading] = useState(true);
   const [exportingFormat, setExportingFormat] = useState<'pdf' | 'excel' | null>(null);
@@ -139,8 +137,6 @@ export function ReportsPage() {
   const [downloadHistory, setDownloadHistory] = useState<ReportDownloadHistoryItem[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
 
-  // Pagination for every report table!
-  const [page, setPage] = useState(1);
   // Independent pagination per selected report section
   const [pageByTab, setPageByTab] = useState<Partial<Record<ReportTab, number>>>({});
   const [pageSize, setPageSize] = useState(10);
@@ -157,16 +153,6 @@ export function ReportsPage() {
     }
     setLoading(true);
     try {
-      const qs = new URLSearchParams({
-        type: tab,
-        dateFrom,
-        dateTo,
-        ...(tab === 'production' && timeFrom ? { timeFrom } : {}),
-        ...(tab === 'production' && timeTo ? { timeTo } : {}),
-        ...(createdByFilter ? { createdBy: createdByFilter } : {}),
-      });
-      const res = await apiRequest<ReportPayload>(`/api/reports?${qs.toString()}`);
-      setReport(res);
       const results = await Promise.all(
         selectedTabs.map(async (t) => {
           const qs = new URLSearchParams({
@@ -189,7 +175,6 @@ export function ReportsPage() {
     } finally {
       setLoading(false);
     }
-  }, [tab, dateFrom, dateTo, timeFrom, timeTo, createdByFilter]);
   }, [selectedTabs, dateFrom, dateTo, timeFrom, timeTo, createdByFilter]);
 
   useEffect(() => {
@@ -295,28 +280,9 @@ export function ReportsPage() {
   });
 
   const handleExportTab = async (fmt: 'pdf' | 'excel') => {
-    if (exportingFormat) return;
     if (exportingFormat || selectedTabs.length === 0) return;
     setExportingFormat(fmt);
     try {
-      await downloadTabReport({
-        type: tab,
-        dateFrom,
-        dateTo,
-        timeFrom: tab === 'production' && timeFrom ? timeFrom : undefined,
-        timeTo: tab === 'production' && timeTo ? timeTo : undefined,
-        createdBy: createdByFilter || undefined,
-        format: fmt,
-        paperSize,
-      });
-      pushToast({
-        type: 'success',
-        title: fmt === 'pdf' ? 'PDF Laporan berhasil diunduh' : 'Excel (.xls) Laporan berhasil diunduh',
-        description:
-          tab === 'production' && (timeFrom || timeTo)
-            ? `Filter jam: ${timeFrom || '00:00'} – ${timeTo || '23:59'} WIB termasuk ringkasan Total Output.`
-            : 'Dokumen siap dibuka atau dibagikan.',
-      });
       if (selectedTabs.length === 1) {
         const singleTab = selectedTabs[0];
         await downloadTabReport({
@@ -389,20 +355,6 @@ export function ReportsPage() {
     }
   };
 
-  const tabs: Array<{ id: ReportTab; label: string; masterOnly?: boolean }> = [
-    ...(isMaster
-      ? [
-        { id: 'master_executive' as const, label: 'Eksekutif Master', masterOnly: true },
-        { id: 'master_branches' as const, label: 'Laporan Semua Daerah / Toko', masterOnly: true },
-        { id: 'master_users' as const, label: 'Kinerja Per Akun', masterOnly: true },
-        { id: 'master_feed' as const, label: 'Semua Inputan User', masterOnly: true },
-      ]
-      : []),
-    { id: 'orders', label: 'Rekap Pesanan (PO)' },
-    { id: 'production', label: 'Produksi & Reject' },
-    { id: 'inventory', label: 'Mutasi & Saldo Stok' },
-    { id: 'shipments', label: 'Rekap Pengiriman (SJ)' },
-  ];
   const tabs: Array<{ id: ReportTab; label: string; masterOnly?: boolean }> = useMemo(
     () => [
       ...(isMaster
@@ -421,14 +373,8 @@ export function ReportsPage() {
     [isMaster]
   );
 
-  // Filter rows locally by search query, then paginate cleanly
-  const filteredRows = useMemo(() => {
-    const raw = report?.rows ?? [];
   const totalMatchingRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return raw;
-    return raw.filter((row) => JSON.stringify(row).toLowerCase().includes(q));
-  }, [report?.rows, search]);
     return selectedTabs.reduce((acc, t) => {
       const raw = reportsByTab[t]?.rows ?? [];
       if (!q) return acc + raw.length;
@@ -436,13 +382,6 @@ export function ReportsPage() {
     }, 0);
   }, [selectedTabs, reportsByTab, search]);
 
-  const totalRows = filteredRows.length;
-  const totalPages = Math.max(Math.ceil(totalRows / pageSize), 1);
-  const safePage = Math.min(page, totalPages);
-  const pagedRows = useMemo(
-    () => filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filteredRows, safePage, pageSize]
-  );
   const hasProductionSelected = selectedTabs.includes('production');
   const hasFeedSelected = selectedTabs.includes('master_feed');
   const allTabsSelected = selectedTabs.length === tabs.length;
@@ -490,23 +429,13 @@ export function ReportsPage() {
       </div>
 
       {/* Zone 2: Structured 2-Row Filter & Export Control Bar */}
-      <div className="no-print space-y-3 rounded-2xl border border-[#E8E4DA] bg-white p-4 shadow-2xs">
-        {/* Row A: Single-Select Jenis Laporan + Periode Tanggal + Aksi Ekspor Tab */}
       <div className="no-print space-y-3 rounded-2xl border border-[#DDD4C7] bg-white p-4">
         {/* Row A: Multi-Select Jenis Laporan (+ Select All) + Periode Tanggal + Aksi Ekspor */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
-            <SingleSelect
-              ariaLabel="Pilih jenis laporan"
             <MultiSelect
               ariaLabel="Pilih satu atau lebih jenis laporan"
               prefixLabel="Laporan"
-              className="min-w-[260px]"
-              value={tab}
-              onChange={(val) => {
-                setTab(val as ReportTab);
-                setPage(1);
-                setSearch('');
               allLabel="Semua Laporan"
               className="min-w-[275px]"
               values={selectedTabs}
@@ -522,8 +451,6 @@ export function ReportsPage() {
               }))}
             />
 
-            <div className="flex items-center gap-2 rounded-xl border border-[#E2DDD0] bg-[#FAF9F5] px-3 py-2 text-xs">
-              <span className="text-[10px] font-extrabold uppercase tracking-wider text-zinc-400">
             <button
               type="button"
               onClick={() => {
@@ -558,13 +485,10 @@ export function ReportsPage() {
                 value={dateFrom}
                 onChange={(e) => {
                   setDateFrom(e.target.value);
-                  setPage(1);
                   resetAllPages();
                 }}
-                className="bg-transparent font-mono font-bold text-[#141619] outline-none"
                 className="bg-transparent font-mono font-semibold text-[#1E1A16] outline-none"
               />
-              <span className="text-zinc-400">s/d</span>
               <span className="text-[#8E857B]">s/d</span>
               <input
                 type="date"
@@ -572,25 +496,20 @@ export function ReportsPage() {
                 value={dateTo}
                 onChange={(e) => {
                   setDateTo(e.target.value);
-                  setPage(1);
                   resetAllPages();
                 }}
-                className="bg-transparent font-mono font-bold text-[#141619] outline-none"
                 className="bg-transparent font-mono font-semibold text-[#1E1A16] outline-none"
               />
             </div>
           </div>
 
-          {/* Compact Export Group for Current Active Report */}
           {/* Compact Export Group for Selected Report(s) */}
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#DDD7C9] bg-white px-3 py-2 text-xs font-bold text-[#141619] hover:bg-[#FAF9F5]"
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#DDD4C7] bg-white px-3 py-2 text-xs font-semibold text-[#1E1A16] hover:bg-[#FAF7F2]"
             >
-              <Printer className="h-3.5 w-3.5 text-zinc-500" /> Cetak
               <Printer className="h-3.5 w-3.5 text-[#5E564C]" /> Cetak
             </button>
             {can('reports:export') && (
@@ -599,11 +518,9 @@ export function ReportsPage() {
                   type="button"
                   disabled={exportingFormat !== null}
                   onClick={() => void handleExportTab('pdf')}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#141619] px-3.5 py-2 text-xs font-bold text-[#F4C954] hover:bg-[#23262C] disabled:opacity-50"
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E1A16] px-3.5 py-2 text-xs font-semibold text-[#E2C27A] hover:bg-[#2A211A] disabled:opacity-50"
                 >
                   <FileText className="h-3.5 w-3.5" />
-                  {exportingFormat === 'pdf' ? 'Menyusun...' : 'PDF'}
                   {exportingFormat === 'pdf'
                     ? 'Menyusun...'
                     : selectedTabs.length > 1
@@ -614,11 +531,9 @@ export function ReportsPage() {
                   type="button"
                   disabled={exportingFormat !== null}
                   onClick={() => void handleExportTab('excel')}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                   className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5" />
-                  {exportingFormat === 'excel' ? 'Menyusun...' : 'Excel (.xls)'}
                   {exportingFormat === 'excel'
                     ? 'Menyusun...'
                     : selectedTabs.length > 1
@@ -663,17 +578,13 @@ export function ReportsPage() {
         )}
 
         {/* Row B: SearchInput + Contextual Dependent Filters */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#F1EEE7] pt-3">
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#EFEAE1] pt-3">
           <SearchInput
             value={search}
             onChange={(v) => {
               setSearch(v);
-              setPage(1);
               resetAllPages();
             }}
-            placeholder="Cari data di dalam tabel laporan ini..."
-            resultCount={totalRows}
             placeholder={
               selectedTabs.length > 1
                 ? `Cari data di seluruh ${selectedTabs.length} laporan aktif...`
@@ -684,7 +595,6 @@ export function ReportsPage() {
           />
 
           <div className="flex flex-wrap items-center gap-2">
-            {tab === 'master_feed' && (
             {hasFeedSelected && (
               <SingleSelect
                 ariaLabel="Filter user penginput"
@@ -693,7 +603,6 @@ export function ReportsPage() {
                 value={createdByFilter}
                 onChange={(val) => {
                   setCreatedByFilter(val);
-                  setPage(1);
                   resetAllPages();
                 }}
                 options={[
@@ -703,10 +612,6 @@ export function ReportsPage() {
               />
             )}
 
-            {tab === 'production' && (
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#E5E0D5] bg-[#FAF9F5] px-3 py-1.5 text-xs">
-                <Clock className="h-3.5 w-3.5 text-[#C48B11]" />
-                <span className="font-bold text-[#141619]">Jam WIB:</span>
             {hasProductionSelected && (
               <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#DDD4C7] bg-[#FAF7F2] px-3 py-1.5 text-xs">
                 <Clock className="h-3.5 w-3.5 text-[#8E640E]" />
@@ -717,13 +622,10 @@ export function ReportsPage() {
                   value={timeFrom}
                   onChange={(e) => {
                     setTimeFrom(e.target.value);
-                    setPage(1);
                     resetAllPages();
                   }}
-                  className="rounded-lg border border-[#DDD7C9] bg-white px-2 py-0.5 font-mono text-xs font-bold text-[#141619] outline-none"
                   className="rounded-lg border border-[#DDD4C7] bg-white px-2 py-0.5 font-mono text-xs font-semibold text-[#1E1A16] outline-none"
                 />
-                <span className="text-zinc-400">s/d</span>
                 <span className="text-[#8E857B]">s/d</span>
                 <input
                   type="time"
@@ -731,13 +633,10 @@ export function ReportsPage() {
                   value={timeTo}
                   onChange={(e) => {
                     setTimeTo(e.target.value);
-                    setPage(1);
                     resetAllPages();
                   }}
-                  className="rounded-lg border border-[#DDD7C9] bg-white px-2 py-0.5 font-mono text-xs font-bold text-[#141619] outline-none"
                   className="rounded-lg border border-[#DDD4C7] bg-white px-2 py-0.5 font-mono text-xs font-semibold text-[#1E1A16] outline-none"
                 />
-                <div className="inline-flex rounded-lg bg-white p-0.5 ring-1 ring-[#E5E0D5]">
                 <div className="inline-flex rounded-lg bg-white p-0.5 ring-1 ring-[#DDD4C7]">
                   {[
                     { label: 'Shift 1', from: '06:00', to: '14:00' },
@@ -750,13 +649,8 @@ export function ReportsPage() {
                       onClick={() => {
                         setTimeFrom(p.from);
                         setTimeTo(p.to);
-                        setPage(1);
                         resetAllPages();
                       }}
-                      className={`rounded-md px-2 py-0.5 text-[10px] font-bold transition ${timeFrom === p.from && timeTo === p.to
-                        ? 'bg-[#141619] text-[#F4C954]'
-                        : 'text-zinc-600 hover:bg-[#FAF9F5]'
-                        }`}
                       className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors ${
                         timeFrom === p.from && timeTo === p.to
                           ? 'bg-[#1E1A16] text-[#E2C27A]'
@@ -773,33 +667,6 @@ export function ReportsPage() {
         </div>
       </div>
 
-      {/* Printable Report Sheet */}
-      <div className="print-sheet overflow-hidden rounded-2xl border border-[#E8E2D6] bg-white">
-        <div className="p-5">
-          <div className="mb-4 flex flex-wrap items-end justify-between border-b border-[#EFEAE0] pb-4">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wider text-amber-700">
-                {settings?.company_name || 'Jakarta Cheese Factory'} · CheeseOps
-              </p>
-              <h2 className="mt-0.5 text-lg font-extrabold text-stone-900">
-                {tabs.find((t) => t.id === tab)?.label}
-              </h2>
-            </div>
-            <div className="text-right text-xs text-stone-600">
-              <p>
-                Periode:{' '}
-                <strong className="font-mono text-stone-900">
-                  {formatJakartaDate(dateFrom)} – {formatJakartaDate(dateTo)}
-                </strong>
-              </p>
-              {tab === 'production' && (timeFrom || timeTo) && (
-                <p className="font-mono text-[11px] font-bold text-blue-700">
-                  Filter Jam: {timeFrom || '00:00'} s/d {timeTo || '23:59'} WIB
-                </p>
-              )}
-              <p className="text-[11px] text-stone-400">Zona Waktu: Asia/Jakarta (WIB)</p>
-            </div>
-          </div>
       {/* Printable Report Sheet(s): renders 1 or multiple selected reports cleanly */}
       {loading && Object.keys(reportsByTab).length === 0 ? (
         <div className="rounded-2xl border border-[#DDD4C7] bg-white py-14 text-center text-sm text-[#5E564C]">
@@ -820,20 +687,6 @@ export function ReportsPage() {
             const safePage = Math.min(pageByTab[currentTab] ?? 1, totalPages);
             const pagedRows = filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-          {loading || !report ? (
-            <div className="py-12 text-center text-sm text-stone-500">Menyusun laporan...</div>
-          ) : (
-            <>
-              {/* Totals strip */}
-              <div className="mb-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                {Object.entries(report.totals).map(([k, v]) => (
-                  <div key={k} className="rounded-xl border border-[#EFEAE0] bg-[#FAF8F4] p-3">
-                    <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
-                      {k.replace(/_pct$/, ' (%)').replace(/_/g, ' ')}
-                    </p>
-                    <p className="mt-1 font-mono text-xl font-extrabold text-stone-900 tabular-nums">
-                      {k.endsWith('_pct') ? `${v}%` : v}
-                    </p>
             return (
               <div
                 key={currentTab}
@@ -871,16 +724,7 @@ export function ReportsPage() {
                       <p className="text-[11px] text-[#7A7065]">Zona Waktu: Asia/Jakarta (WIB)</p>
                     </div>
                   </div>
-                ))}
-              </div>
 
-              {pagedRows.length === 0 ? (
-                <EmptyState
-                  title="Tidak ada data laporan pada periode/filter ini"
-                  description="Coba perluas rentang tanggal atau ubah kata kunci pencarian."
-                />
-              ) : (
-                <div className="overflow-x-auto">
                   {!report ? (
                     <div className="py-10 text-center text-xs text-[#5E564C]">
                       Memuat {tabMeta?.label}...
@@ -1314,9 +1158,6 @@ export function ReportsPage() {
                     </>
                   )}
                 </div>
-              )}
-            </>
-          )}
 
                 {report && totalRows > 0 && (
                   <PaginationBar
@@ -1338,19 +1179,6 @@ export function ReportsPage() {
           })}
         </div>
       )}
-
-        {/* Pagination on EVERY report tab! */}
-        {!loading && report && totalRows > 0 && (
-          <PaginationBar
-            page={safePage}
-            totalPages={totalPages}
-            total={totalRows}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
-        )}
-      </div>
 
       {/* MASTER & SUPERVISOR: MULTI-DATASET DATABASE REPORT DOWNLOAD MODAL */}
       <Modal
