@@ -12,6 +12,20 @@ export class ApiError extends Error {
 }
 
 const TOKEN_STORAGE_KEY = 'cheeseops_session_token';
+const API_BASE_URL = (
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ||
+  ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(path)) {
+    return path;
+  }
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -34,13 +48,14 @@ export function setStoredToken(token: string | null): void {
 }
 
 export function buildAuthedFileUrl(path: string, download = false): string {
+  const resolved = resolveApiUrl(path);
   const token = getStoredToken();
-  const sep = path.includes('?') ? '&' : '?';
+  const sep = resolved.includes('?') ? '&' : '?';
   const params = new URLSearchParams();
   if (token) params.set('token', token);
   if (download) params.set('download', '1');
   const qs = params.toString();
-  return qs ? `${path}${sep}${qs}` : path;
+  return qs ? `${resolved}${sep}${qs}` : resolved;
 }
 
 export function generateIdempotencyKey(prefix = 'op'): string {
@@ -73,7 +88,7 @@ export async function apiRequest<T>(
     headers['Idempotency-Key'] = options.idempotencyKey;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     method: options?.method ?? 'GET',
     headers,
     body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -128,7 +143,7 @@ export async function downloadCsvReport(
     dateTo,
     ...(createdBy ? { createdBy } : {}),
   });
-  const url = `/api/reports/export?${qs.toString()}`;
+  const url = resolveApiUrl(`/api/reports/export?${qs.toString()}`);
   const res = await fetch(url, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
@@ -158,7 +173,7 @@ export async function downloadDatabaseReportBundle(payload: {
   reportTitle?: string;
 }): Promise<void> {
   const token = getStoredToken();
-  const res = await fetch('/api/reports/export-database', {
+  const res = await fetch(resolveApiUrl('/api/reports/export-database'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -203,7 +218,7 @@ export async function downloadTabReport(params: {
     ...(params.createdBy ? { createdBy: params.createdBy } : {}),
     ...(params.paperSize ? { paperSize: params.paperSize } : {}),
   });
-  const res = await fetch(`/api/reports/export-tab?${qs.toString()}`, {
+  const res = await fetch(resolveApiUrl(`/api/reports/export-tab?${qs.toString()}`), {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {
@@ -229,7 +244,7 @@ export async function downloadDashboardPdf(
 ): Promise<void> {
   const token = getStoredToken();
   const qs = new URLSearchParams({ dateFrom, dateTo, paperSize });
-  const res = await fetch(`/api/dashboard/pdf?${qs.toString()}`, {
+  const res = await fetch(resolveApiUrl(`/api/dashboard/pdf?${qs.toString()}`), {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {
@@ -249,7 +264,7 @@ export async function downloadDashboardPdf(
 
 export async function downloadShipmentPdf(shipmentId: string, shipmentNo: string): Promise<void> {
   const token = getStoredToken();
-  const res = await fetch(`/api/shipments/${encodeURIComponent(shipmentId)}/pdf`, {
+  const res = await fetch(resolveApiUrl(`/api/shipments/${encodeURIComponent(shipmentId)}/pdf`), {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {
@@ -285,7 +300,7 @@ export async function downloadRawMaterialReport(params: {
     ...(params.dateTo ? { dateTo: params.dateTo } : {}),
     ...(params.paperSize ? { paperSize: params.paperSize } : {}),
   });
-  const res = await fetch(`/api/raw-materials/report/export?${qs.toString()}`, {
+  const res = await fetch(resolveApiUrl(`/api/raw-materials/report/export?${qs.toString()}`), {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {

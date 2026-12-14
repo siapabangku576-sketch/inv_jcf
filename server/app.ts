@@ -94,6 +94,13 @@ export function createApp(customStore?: CheeseOpsStore, customRealtime?: Realtim
   const app = express();
 
   app.disable('x-powered-by');
+  if (
+    process.env.TRUST_PROXY === 'true' ||
+    process.env.NODE_ENV === 'production' ||
+    Boolean(process.env.PORT)
+  ) {
+    app.set('trust proxy', 1);
+  }
   app.use(buildSecurityHeaders());
   app.use(permissionsPolicyHeader());
   app.use(buildCorsMiddleware());

@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: inv-jcf-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --include=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "true"
+      - key: STORAGE_MODE
+        value: local
+      - key: BUSINESS_TIMEZONE
+        value: Asia/Jakarta
+      - key: ALLOWED_ORIGINS
+        value: https://inv-jcf.pages.dev,https://*.pages.dev
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

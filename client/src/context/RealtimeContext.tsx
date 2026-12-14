@@ -4,7 +4,7 @@ import type {
   RealtimeEntity,
   RealtimeEventPayload,
 } from '@shared/types.ts';
-import { apiRequest, getStoredToken } from '../lib/api.ts';
+import { apiRequest, getStoredToken, resolveApiUrl } from '../lib/api.ts';
 import { useAuth } from './AuthContext.tsx';
 import { useToast } from '../components/UiPrimitives.tsx';
 
@@ -107,7 +107,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       const latestToken = getStoredToken();
       if (!latestToken) return;
 
-      const url = `/api/realtime/stream?token=${encodeURIComponent(latestToken)}`;
+      const url = resolveApiUrl(`/api/realtime/stream?token=${encodeURIComponent(latestToken)}`);
       es = new EventSource(url);
 
       es.addEventListener('connected', (ev) => {

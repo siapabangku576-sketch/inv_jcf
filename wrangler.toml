@@ -1,0 +1,9 @@
+# Cloudflare Pages configuration (Frontend + Pages Functions `/api/*` reverse proxy)
+# Docs: https://developers.cloudflare.com/pages/functions/wrangler-configuration/
+name = "inv-jcf"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+# Set `API_ORIGIN` in Cloudflare Pages Dashboard -> Settings -> Environment variables
+# (Production & Preview), pointing to your deployed Node.js backend URL, e.g.:
+#   API_ORIGIN = "https://jcf-api.onrender.com"

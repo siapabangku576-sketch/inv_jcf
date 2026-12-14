@@ -79,6 +79,33 @@ function isLocalDevOrigin(origin: string): boolean {
   }
 }
 
+function isOriginInAllowlist(origin: string, allowlist: Set<string>): boolean {
+  if (allowlist.has(origin)) return true;
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+  for (const entry of allowlist) {
+    // Support explicit wildcard subdomain entries such as "https://*.pages.dev"
+    const wildcardIdx = entry.indexOf('://*.');
+    if (wildcardIdx === -1) continue;
+    const expectedProto = `${entry.slice(0, wildcardIdx)}:`;
+    const suffix = entry.slice(wildcardIdx + 4).toLowerCase(); // e.g. ".pages.dev"
+    const originHost = parsedOrigin.hostname.toLowerCase();
+    if (
+      parsedOrigin.protocol === expectedProto &&
+      suffix.length > 1 &&
+      originHost.endsWith(suffix) &&
+      originHost.length > suffix.length
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildCorsMiddleware(): RequestHandler {
   const isProd = process.env.NODE_ENV === 'production';
   const raw =
@@ -87,7 +114,7 @@ export function buildCorsMiddleware(): RequestHandler {
   const allowlist = new Set(
     raw
       .split(',')
-      .map((s) => s.trim())
+      .map((s) => s.trim().replace(/\/+$/, ''))
       .filter(Boolean)
   );
 
@@ -99,7 +126,7 @@ export function buildCorsMiddleware(): RequestHandler {
     if (!origin) {
       // Same-origin GET / server-to-server / supertest (no Origin header)
       allowed = true;
-    } else if (allowlist.has(origin)) {
+    } else if (isOriginInAllowlist(origin, allowlist)) {
       allowed = true;
     } else if (hostHeader) {
       // Always allow exact same-origin requests (e.g. frontend served from same Express host/port)
